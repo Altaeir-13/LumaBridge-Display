@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::all, clippy::pedantic)]
 
+use lumabridge_core::diagnostics::{classify_connection_error, ConnectionFailurePhase};
 use lumabridge_core::node::{LumaBridgeNode, NodeConfig, NodeError, NodeMediaEvent};
 use lumabridge_core::telemetry::SessionTelemetrySummary;
 use lumabridge_protocol::control::{
@@ -350,21 +351,28 @@ async fn run_receiver(mut args: CliArgs) -> Result<SessionTelemetrySummary, Node
     let ci_auto_approve = args.ci_auto_approve_pairing;
     loop {
         if pin_window.remaining_attempts(pair_clock.elapsed().as_secs()) == 0 {
-            return Err(NodeError::Security(
-                lumabridge_security::error::SecurityError::PairingState(
-                    "PIN pairing attempts exhausted",
-                ),
+            let err = NodeError::Security(lumabridge_security::error::SecurityError::PairingState(
+                "PIN pairing attempts exhausted",
             ));
+            let diag = classify_connection_error(ConnectionFailurePhase::Pairing, &err);
+            eprintln!("{}", diag.format_log_line("receiver"));
+            return Err(err);
         }
-        let pair_now = now_unix();
-        let Ok(pair_link) = pair_srv
-            .accept_link(LUMABRIDGE_PAIR_ALPN_V1, pair_now)
+        let pair_link = match pair_srv
+            .accept_link_with_clock(LUMABRIDGE_PAIR_ALPN_V1, now_unix)
             .await
-        else {
-            continue;
+        {
+            Ok(link) => link,
+            Err(err) => {
+                let node_err = NodeError::Transport(err);
+                let diag =
+                    classify_connection_error(ConnectionFailurePhase::PairingAccept, &node_err);
+                eprintln!("{}", diag.format_log_line("receiver"));
+                continue;
+            }
         };
         let now_ms = u64::try_from(pair_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if node
+        match node
             .accept_pairing_over_link(
                 pair_link,
                 Some(&pin_window),
@@ -374,15 +382,26 @@ async fn run_receiver(mut args: CliArgs) -> Result<SessionTelemetrySummary, Node
                 |p| prompt_local_pairing_approval(p, ci_auto_approve),
             )
             .await
-            .is_ok()
         {
-            break;
+            Ok(_) => break,
+            Err(err) => {
+                let diag = classify_connection_error(ConnectionFailurePhase::Pairing, &err);
+                eprintln!("{}", diag.format_log_line("receiver"));
+            }
         }
     }
     pair_srv.close();
 
-    let op_now = now_unix();
-    let op_link = op_srv.accept_link(LUMABRIDGE_ALPN_V1, op_now).await?;
+    let op_link = op_srv
+        .accept_link_with_clock(LUMABRIDGE_ALPN_V1, now_unix)
+        .await
+        .map_err(|err| {
+            let node_err = NodeError::Transport(err);
+            let diag =
+                classify_connection_error(ConnectionFailurePhase::OperationalAccept, &node_err);
+            eprintln!("{}", diag.format_log_line("receiver"));
+            node_err
+        })?;
     let mut session = node
         .accept_operational_session(
             op_link,
@@ -404,7 +423,11 @@ async fn run_receiver(mut args: CliArgs) -> Result<SessionTelemetrySummary, Node
             },
             now_unix(),
         )
-        .await?;
+        .await
+        .inspect_err(|err| {
+            let diag = classify_connection_error(ConnectionFailurePhase::OperationalSession, err);
+            eprintln!("{}", diag.format_log_line("receiver"));
+        })?;
 
     session.set_media_origin_synthetic(args.synthetic_media);
     let start = Instant::now();
@@ -555,18 +578,18 @@ async fn run_host(mut args: CliArgs) -> Result<SessionTelemetrySummary, NodeErro
     drop(pin_str);
     let ci_auto_approve = args.ci_auto_approve_pairing;
     let paired_rec = node
-        .pair_with_pin(
+        .pair_with_pin_with_clock(
             args.transport,
             pair_addr,
             rx_device_id,
             &pin_secret,
-            now_unix(),
+            now_unix,
             |p| prompt_local_pairing_approval(p, ci_auto_approve),
         )
         .await?;
 
     let mut session = node
-        .connect_operational_session(
+        .connect_operational_session_with_clock(
             args.transport,
             op_addr,
             paired_rec.device_id,
@@ -584,7 +607,7 @@ async fn run_host(mut args: CliArgs) -> Result<SessionTelemetrySummary, NodeErro
                 latency_profile: LatencyProfile::LowLatency,
             }],
             Permissions::EXTEND_DISPLAY,
-            now_unix(),
+            now_unix,
         )
         .await?;
 

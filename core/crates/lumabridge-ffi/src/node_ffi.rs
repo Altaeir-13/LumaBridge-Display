@@ -8,6 +8,7 @@ use crate::{
     alloc_rust_owned_buffer, read_and_validate_abi_input, validate_abi_output, LbAbiHeader,
     LbOwnedBuffer, LbStatus,
 };
+use lumabridge_core::diagnostics::{classify_connection_error, ConnectionFailurePhase};
 use lumabridge_core::node::{
     LumaBridgeNode, NodeConfig, NodeError, NodeMediaEvent, NodeSignalEvent,
 };
@@ -431,7 +432,6 @@ async fn run_ffi_loopback_session(
     kind: TransportKind,
     frame_count: u32,
 ) -> Result<lumabridge_core::telemetry::SessionTelemetrySummary, lumabridge_core::node::NodeError> {
-    let now = now_unix_secs();
     let mut rng = CheckedOsCryptoRng::preflight()?;
     let pin_win = PinPairingWindow::new();
     let pair_clock = Instant::now();
@@ -446,24 +446,32 @@ async fn run_ffi_loopback_session(
     let op_addr = op_srv.local_addr()?;
 
     let accept_pair = async {
-        let link = pair_srv.accept_link(LUMABRIDGE_PAIR_ALPN_V1, now).await?;
+        let link = pair_srv
+            .accept_link_with_clock(LUMABRIDGE_PAIR_ALPN_V1, now_unix_secs)
+            .await?;
         let now_mono_ms = u64::try_from(pair_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-        rx.accept_pairing_over_link(link, Some(&pin_win), None, now, now_mono_ms, |p| {
+        rx.accept_pairing_over_link(
+            link,
+            Some(&pin_win),
+            None,
+            now_unix_secs(),
+            now_mono_ms,
+            |p| HumanApprovalDecision::Approve {
+                pairing_attempt_id: p.pairing_attempt_id,
+                peer_device_id: p.peer_device_id,
+                granted_base_perms: Permissions::EXTEND_DISPLAY,
+            },
+        )
+        .await
+    };
+    let init_pair =
+        host.pair_with_pin_with_clock(kind, pair_addr, rx.device_id(), &pin, now_unix_secs, |p| {
             HumanApprovalDecision::Approve {
                 pairing_attempt_id: p.pairing_attempt_id,
                 peer_device_id: p.peer_device_id,
                 granted_base_perms: Permissions::EXTEND_DISPLAY,
             }
-        })
-        .await
-    };
-    let init_pair = host.pair_with_pin(kind, pair_addr, rx.device_id(), &pin, now, |p| {
-        HumanApprovalDecision::Approve {
-            pairing_attempt_id: p.pairing_attempt_id,
-            peer_device_id: p.peer_device_id,
-            granted_base_perms: Permissions::EXTEND_DISPLAY,
-        }
-    });
+        });
     let (r_pair, h_pair) = tokio::join!(accept_pair, init_pair);
     r_pair?;
     h_pair?;
@@ -471,7 +479,9 @@ async fn run_ffi_loopback_session(
 
     let (r_sess_res, h_sess_res) = tokio::join!(
         async {
-            let link = op_srv.accept_link(LUMABRIDGE_ALPN_V1, now).await?;
+            let link = op_srv
+                .accept_link_with_clock(LUMABRIDGE_ALPN_V1, now_unix_secs)
+                .await?;
             rx.accept_operational_session(
                 link,
                 |_req, _caps| {
@@ -490,11 +500,11 @@ async fn run_ffi_loopback_session(
                         capture_mode: CaptureMode::WindowsIddVirtualMonitor,
                     }]
                 },
-                now,
+                now_unix_secs(),
             )
             .await
         },
-        host.connect_operational_session(
+        host.connect_operational_session_with_clock(
             kind,
             op_addr,
             rx.device_id(),
@@ -512,7 +522,7 @@ async fn run_ffi_loopback_session(
                 latency_profile: LatencyProfile::LowLatency,
             }],
             Permissions::EXTEND_DISPLAY,
-            now,
+            now_unix_secs,
         )
     );
     let mut rx_sess = r_sess_res?;
@@ -1029,23 +1039,25 @@ pub unsafe extern "C" fn lb_node_host_connect(
         let init_bitrate = cfg.initial_bitrate_bps.clamp(1_000_000, 100_000_000);
 
         let connect_res = wrapper.runtime.block_on(async {
+            let mut active_phase = ConnectionFailurePhase::Pairing;
             let fut = async {
                 let rec = wrapper
                     .node
-                    .pair_with_pin(
+                    .pair_with_pin_with_clock(
                         kind,
                         pair_addr,
                         peer_hint,
                         &pin_secret,
-                        now_unix_secs(),
+                        now_unix_secs,
                         |p| {
                             invoke_ffi_pairing_approval(approval_cb, approval_ctx as *mut c_void, p)
                         },
                     )
                     .await?;
+                active_phase = ConnectionFailurePhase::OperationalSession;
                 let mut session = wrapper
                     .node
-                    .connect_operational_session(
+                    .connect_operational_session_with_clock(
                         kind,
                         op_addr,
                         rec.device_id,
@@ -1063,19 +1075,28 @@ pub unsafe extern "C" fn lb_node_host_connect(
                             latency_profile: LatencyProfile::LowLatency,
                         }],
                         Permissions::EXTEND_DISPLAY,
-                        now_unix_secs(),
+                        now_unix_secs,
                     )
                     .await?;
                 let _ = session.send_clock_sync_ping(1, 0).await;
                 Ok::<lumabridge_core::node::ActiveNodeSession, NodeError>(session)
             };
-            tokio::time::timeout(timeout_dur, fut)
-                .await
-                .map_err(|_| NodeError::InvalidConfig("host connect timed out"))?
+            match tokio::time::timeout(timeout_dur, fut).await {
+                Ok(res) => res.map_err(|err| (active_phase, err)),
+                Err(_) => Err((
+                    active_phase,
+                    NodeError::Transport(TransportError::Timeout("host connect timed out")),
+                )),
+            }
         });
 
-        let Ok(mut session) = connect_res else {
-            return LbStatus::Faulted;
+        let mut session = match connect_res {
+            Ok(session) => session,
+            Err((phase, err)) => {
+                let diag = classify_connection_error(phase, &err);
+                eprintln!("{}", diag.format_log_line("host"));
+                return LbStatus::Faulted;
+            }
         };
 
         let shared = Arc::new(Mutex::new(HostSharedState {
@@ -1536,18 +1557,34 @@ pub unsafe extern "C" fn lb_node_receiver_start(
             };
             let accept_res = async {
                 loop {
-                    if *stop_rx.borrow() || pin_win.remaining_attempts(pin_clock.elapsed().as_secs()) == 0 {
-                        return Ok::<_, NodeError>(None);
+                    if *stop_rx.borrow() {
+                        return Ok::<_, (ConnectionFailurePhase, NodeError)>(None);
+                    }
+                    if pin_win.remaining_attempts(pin_clock.elapsed().as_secs()) == 0 {
+                        return Err((
+                            ConnectionFailurePhase::Pairing,
+                            NodeError::Security(
+                                lumabridge_security::error::SecurityError::PairingWindowClosed,
+                            ),
+                        ));
                     }
                     let pair_link = tokio::select! {
                         _ = stop_rx.changed() => return Ok(None),
-                        res = pair_srv.accept_link(LUMABRIDGE_PAIR_ALPN_V1, now_unix_secs()) => match res {
+                        res = pair_srv.accept_link_with_clock(LUMABRIDGE_PAIR_ALPN_V1, now_unix_secs) => match res {
                             Ok(link) => link,
-                            Err(_) => continue,
+                            Err(err) => {
+                                let node_err = NodeError::Transport(err);
+                                let diag = classify_connection_error(
+                                    ConnectionFailurePhase::PairingAccept,
+                                    &node_err,
+                                );
+                                eprintln!("{}", diag.format_log_line("receiver"));
+                                continue;
+                            }
                         },
                     };
                     let now_ms = u64::try_from(pin_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    if node_ref
+                    match node_ref
                         .accept_pairing_over_link(
                             pair_link,
                             Some(&pin_win),
@@ -1563,16 +1600,22 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                             },
                         )
                         .await
-                        .is_ok()
                     {
-                        break;
+                        Ok(_) => break,
+                        Err(err) => {
+                            let diag =
+                                classify_connection_error(ConnectionFailurePhase::Pairing, &err);
+                            eprintln!("{}", diag.format_log_line("receiver"));
+                        }
                     }
                 }
                 pair_srv.close();
 
                 let op_link = tokio::select! {
                     _ = stop_rx.changed() => return Ok(None),
-                    res = op_srv.accept_link(LUMABRIDGE_ALPN_V1, now_unix_secs()) => res?,
+                    res = op_srv.accept_link_with_clock(LUMABRIDGE_ALPN_V1, now_unix_secs) => {
+                        res.map_err(|err| (ConnectionFailurePhase::OperationalAccept, NodeError::Transport(err)))?
+                    }
                 };
                 let session = node_ref
                     .accept_operational_session(
@@ -1595,19 +1638,34 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                         },
                         now_unix_secs(),
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| (ConnectionFailurePhase::OperationalSession, err))?;
                 Ok(Some(session))
             }
             .await;
 
-            let Ok(Some(mut session)) = accept_res else {
-                pair_srv.close();
-                op_srv.close();
-                if let Ok(mut g) = queue_bg.0.lock() {
-                    g.stopped = true;
+            let mut session = match accept_res {
+                Ok(Some(session)) => session,
+                Ok(None) => {
+                    pair_srv.close();
+                    op_srv.close();
+                    if let Ok(mut g) = queue_bg.0.lock() {
+                        g.stopped = true;
+                    }
+                    queue_bg.1.notify_all();
+                    return;
                 }
-                queue_bg.1.notify_all();
-                return;
+                Err((phase, err)) => {
+                    let diag = classify_connection_error(phase, &err);
+                    eprintln!("{}", diag.format_log_line("receiver"));
+                    pair_srv.close();
+                    op_srv.close();
+                    if let Ok(mut g) = queue_bg.0.lock() {
+                        g.stopped = true;
+                    }
+                    queue_bg.1.notify_all();
+                    return;
+                }
             };
 
             let start = Instant::now();
@@ -2677,5 +2735,251 @@ mod tests {
         assert_eq!(unsafe { lb_node_receiver_stop(rx_sess) }, LbStatus::Ok);
         assert_eq!(unsafe { lb_node_destroy(host_node) }, LbStatus::Ok);
         assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ffi_receiver_started_before_host_creation_connects_cleanly() {
+        extern "C" fn approve_pairing(
+            _user_ctx: *mut c_void,
+            prompt: *const LbPairingApprovalPrompt,
+            out_decision: *mut LbPairingApprovalDecision,
+        ) -> LbStatus {
+            if prompt.is_null() || out_decision.is_null() {
+                return LbStatus::InvalidArgument;
+            }
+            // SAFETY: Valid pointers supplied by `invoke_ffi_pairing_approval`.
+            let p = unsafe { &*prompt };
+            let d = unsafe { &mut *out_decision };
+            d.abi = LbAbiHeader::new::<LbPairingApprovalDecision>();
+            d.pairing_attempt_id = p.pairing_attempt_id;
+            d.peer_device_id_hex = p.peer_device_id_hex;
+            d.approved = 1;
+            d.reserved0 = [0; 2];
+            d.granted_base_perms = LB_PERM_EXTEND_DISPLAY;
+            LbStatus::Ok
+        }
+
+        let rx_cfg = make_cfg(LbNodeRole::Controller, "FfiEarlyRx");
+        let mut rx_node: *mut LbNodeHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { lb_node_create(&raw const rx_cfg, &raw mut rx_node) },
+            LbStatus::Ok
+        );
+
+        let mut bind_buf = [0u8; 64];
+        let bind_str = b"127.0.0.1:0";
+        bind_buf[..bind_str.len()].copy_from_slice(bind_str);
+        let rx_start_cfg = LbReceiverStartConfig {
+            abi: LbAbiHeader::new::<LbReceiverStartConfig>(),
+            transport_kind: LbNodeTransportKind::QuicDatagram as u32,
+            bind_addr_len: u32::try_from(bind_str.len()).unwrap_or(0),
+            bind_addr_utf8: bind_buf,
+            width: 1920,
+            height: 1080,
+            fps_num: 60,
+            fps_den: 1,
+            enable_mdns: 0,
+            reserved0: 0,
+            reserved1: 0,
+            reserved2: 0,
+            approval_cb: Some(approve_pairing),
+            approval_user_ctx: ptr::null_mut(),
+        };
+        let mut rx_sess: *mut LbReceiverSessionHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { lb_node_receiver_start(rx_node, &raw const rx_start_cfg, &raw mut rx_sess) },
+            LbStatus::Ok
+        );
+
+        let mut ep = LbReceiverEndpoints {
+            abi: LbAbiHeader::new::<LbReceiverEndpoints>(),
+            pair_addr_utf8: [0u8; 64],
+            op_addr_utf8: [0u8; 64],
+            device_id_hex: [0u8; 65],
+            pin_ascii: [0u8; 17],
+            reserved0: [0u8; 6],
+        };
+        assert_eq!(
+            unsafe { lb_node_receiver_get_endpoints(rx_sess, &raw mut ep) },
+            LbStatus::Ok
+        );
+
+        // Wait > 1s after receiver starts awaiting accept_link before creating host identity/cert.
+        std::thread::sleep(Duration::from_millis(1150));
+
+        let host_cfg = make_cfg(LbNodeRole::Host, "FfiDelayedHost");
+        let mut host_node: *mut LbNodeHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { lb_node_create(&raw const host_cfg, &raw mut host_node) },
+            LbStatus::Ok
+        );
+
+        let cstr_len = |s: &[u8]| s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        let pair_len = cstr_len(&ep.pair_addr_utf8);
+        let op_len = cstr_len(&ep.op_addr_utf8);
+        let did_len = cstr_len(&ep.device_id_hex);
+        let pin_len = cstr_len(&ep.pin_ascii);
+        let mut pin_16 = [0u8; 16];
+        pin_16[..pin_len].copy_from_slice(&ep.pin_ascii[..pin_len]);
+        let mut did_64 = [0u8; 64];
+        did_64[..did_len].copy_from_slice(&ep.device_id_hex[..did_len]);
+
+        let host_conn_cfg = LbHostConnectConfig {
+            abi: LbAbiHeader::new::<LbHostConnectConfig>(),
+            transport_kind: LbNodeTransportKind::QuicDatagram as u32,
+            reserved0: 0,
+            pair_addr_utf8: ep.pair_addr_utf8,
+            op_addr_utf8: ep.op_addr_utf8,
+            pin_ascii: pin_16,
+            peer_device_id_hex: did_64,
+            pair_addr_len: u32::try_from(pair_len).unwrap_or(0),
+            op_addr_len: u32::try_from(op_len).unwrap_or(0),
+            pin_len: u32::try_from(pin_len).unwrap_or(0),
+            peer_device_id_len: u32::try_from(did_len).unwrap_or(0),
+            width: 1920,
+            height: 1080,
+            fps_num: 60,
+            fps_den: 1,
+            initial_bitrate_bps: 15_000_000,
+            timeout_ms: 8_000,
+            approval_cb: Some(approve_pairing),
+            approval_user_ctx: ptr::null_mut(),
+        };
+        let mut host_sess: *mut LbHostSessionHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                lb_node_host_connect(host_node, &raw const host_conn_cfg, &raw mut host_sess)
+            },
+            LbStatus::Ok
+        );
+        assert!(!host_sess.is_null());
+
+        assert_eq!(unsafe { lb_node_host_close(host_sess) }, LbStatus::Ok);
+        assert_eq!(unsafe { lb_node_receiver_stop(rx_sess) }, LbStatus::Ok);
+        assert_eq!(unsafe { lb_node_destroy(host_node) }, LbStatus::Ok);
+        assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ffi_300s_backdate_stale_timestamp_fails_and_post_wait_clock_passes() {
+        use lumabridge_core::diagnostics::ConnectionFailureCategory;
+        use lumabridge_security::error::SecurityError;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        for (role_kind, kind) in [
+            (
+                LbNodeTransportKind::QuicDatagram,
+                TransportKind::QuicDatagram,
+            ),
+            (LbNodeTransportKind::TcpTls, TransportKind::TcpTls),
+        ] {
+            let mut rx_cfg = make_cfg(LbNodeRole::Controller, "Ffi300Rx");
+            rx_cfg.transport_kind = role_kind as u32;
+            let mut host_cfg = make_cfg(LbNodeRole::Host, "Ffi300Host");
+            host_cfg.transport_kind = role_kind as u32;
+
+            let mut rx_node: *mut LbNodeHandle = ptr::null_mut();
+            let mut host_node: *mut LbNodeHandle = ptr::null_mut();
+            assert_eq!(
+                unsafe { lb_node_create(&raw const rx_cfg, &raw mut rx_node) },
+                LbStatus::Ok
+            );
+            assert_eq!(
+                unsafe { lb_node_create(&raw const host_cfg, &raw mut host_node) },
+                LbStatus::Ok
+            );
+
+            // SAFETY: Validated non-null aligned handles created by `lb_node_create`.
+            let rx_w = unsafe { &*rx_node };
+            let host_w = unsafe { &*host_node };
+            let t_now = now_unix_secs();
+
+            rx_w.runtime.block_on(async {
+                let srv = rx_w
+                    .node
+                    .bind_server(kind, SocketAddr::from(([127, 0, 0, 1], 0)), true)
+                    .await
+                    .expect("bind pairing server");
+                let addr = srv.local_addr().expect("local addr");
+
+                // Case A: Within 300s backdate (60s < 300s), eager timestamp still passes.
+                let t_within_300 = t_now.saturating_sub(60);
+                let (srv_a, cli_a) = tokio::join!(
+                    srv.accept_link(LUMABRIDGE_PAIR_ALPN_V1, t_within_300),
+                    lumabridge_transport::connection::connect_client_link_with_clock(
+                        kind,
+                        addr,
+                        host_w.node.cert(),
+                        host_w.node.pairing_trust_policy(),
+                        rx_w.node.device_id(),
+                        LUMABRIDGE_PAIR_ALPN_V1,
+                        || t_now,
+                        &host_w.node.config().transport_config,
+                    )
+                );
+                assert!(srv_a.is_ok(), "within 300s backdate must succeed ({kind:?})");
+                assert!(cli_a.is_ok(), "client within 300s must succeed ({kind:?})");
+
+                // Case B: Exceeding 300s backdate (310s > 300s), eager timestamp FAILS with CertificateExpired.
+                let t_beyond_300 = t_now.saturating_sub(310);
+                let (srv_b, _cli_b) = tokio::join!(
+                    srv.accept_link(LUMABRIDGE_PAIR_ALPN_V1, t_beyond_300),
+                    lumabridge_transport::connection::connect_client_link_with_clock(
+                        kind,
+                        addr,
+                        host_w.node.cert(),
+                        host_w.node.pairing_trust_policy(),
+                        rx_w.node.device_id(),
+                        LUMABRIDGE_PAIR_ALPN_V1,
+                        || t_now,
+                        &host_w.node.config().transport_config,
+                    )
+                );
+                let err_b = srv_b.err().expect("stale >300s timestamp must fail");
+                assert!(
+                    matches!(
+                        err_b,
+                        TransportError::Security(SecurityError::CertificateExpired)
+                    ),
+                    "expected CertificateExpired for >300s stale timestamp ({kind:?}), got {err_b:?}"
+                );
+                let diag_b = classify_connection_error(
+                    ConnectionFailurePhase::PairingAccept,
+                    &NodeError::Transport(err_b),
+                );
+                assert_eq!(diag_b.category, ConnectionFailureCategory::CertificateValidity);
+
+                // Case C: Fixed post-wait clock advances from t_beyond_300 to t_now before validation -> PASSES.
+                let clock = Arc::new(AtomicU64::new(t_beyond_300));
+                let srv_clock = Arc::clone(&clock);
+                let srv_fut = srv.accept_link_with_clock(LUMABRIDGE_PAIR_ALPN_V1, || {
+                    srv_clock.load(Ordering::SeqCst)
+                });
+                let cli_fut = async {
+                    clock.store(t_now, Ordering::SeqCst);
+                    lumabridge_transport::connection::connect_client_link_with_clock(
+                        kind,
+                        addr,
+                        host_w.node.cert(),
+                        host_w.node.pairing_trust_policy(),
+                        rx_w.node.device_id(),
+                        LUMABRIDGE_PAIR_ALPN_V1,
+                        || clock.load(Ordering::SeqCst),
+                        &host_w.node.config().transport_config,
+                    )
+                    .await
+                };
+                let (srv_c, cli_c) = tokio::join!(srv_fut, cli_fut);
+                assert!(srv_c.is_ok(), "post-wait clock fix must pass ({kind:?})");
+                assert!(cli_c.is_ok(), "client post-wait clock fix must pass ({kind:?})");
+
+                srv.close();
+            });
+
+            assert_eq!(unsafe { lb_node_destroy(host_node) }, LbStatus::Ok);
+            assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
+        }
     }
 }

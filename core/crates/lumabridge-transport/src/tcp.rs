@@ -80,6 +80,76 @@ impl BoundedMediaRxQueue {
     }
 }
 
+fn map_tcp_tls_handshake_error(err: &std::io::Error, server: bool) -> TransportError {
+    if let Some(rustls_err) = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+    {
+        return match rustls_err {
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Expired | rustls::CertificateError::NotValidYet,
+            )
+            | rustls::Error::AlertReceived(rustls::AlertDescription::CertificateExpired) => {
+                TransportError::Security(
+                    lumabridge_security::error::SecurityError::CertificateExpired,
+                )
+            }
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked)
+            | rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRevoked) => {
+                TransportError::Revoked
+            }
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+            | rustls::Error::AlertReceived(rustls::AlertDescription::UnknownCA) => {
+                TransportError::Security(lumabridge_security::error::SecurityError::UntrustedDevice)
+            }
+            rustls::Error::NoApplicationProtocol
+            | rustls::Error::AlertReceived(rustls::AlertDescription::NoApplicationProtocol) => {
+                TransportError::Security(lumabridge_security::error::SecurityError::AlpnMismatch)
+            }
+            rustls::Error::General(msg) if msg.contains("pinned device_id") => {
+                TransportError::Security(
+                    lumabridge_security::error::SecurityError::IdentityMismatch(
+                        "peer certificate device_id does not match pinned device_id",
+                    ),
+                )
+            }
+            rustls::Error::InvalidCertificate(_)
+            | rustls::Error::AlertReceived(
+                rustls::AlertDescription::BadCertificate
+                | rustls::AlertDescription::CertificateUnknown,
+            ) => TransportError::Security(
+                lumabridge_security::error::SecurityError::CertificateValidation(
+                    "peer certificate rejected during TCP TLS handshake",
+                ),
+            ),
+            _ => TransportError::HandshakeFailed(if server {
+                "TCP TLS server handshake rejected"
+            } else {
+                "TCP TLS client handshake rejected"
+            }),
+        };
+    }
+
+    match err.kind() {
+        std::io::ErrorKind::TimedOut => TransportError::Timeout(if server {
+            "TCP TLS server handshake timed out"
+        } else {
+            "TCP TLS client handshake timed out"
+        }),
+        std::io::ErrorKind::UnexpectedEof
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::BrokenPipe => {
+            TransportError::ConnectionClosed("TCP TLS handshake connection closed")
+        }
+        _ => TransportError::HandshakeFailed(if server {
+            "TCP TLS server handshake rejected"
+        } else {
+            "TCP TLS client handshake rejected"
+        }),
+    }
+}
+
 /// Server listener wrapping `tokio::net::TcpListener` + `tokio_rustls::TlsAcceptor`.
 pub struct TcpTlsServer {
     listener: TcpListener,
@@ -115,6 +185,20 @@ impl TcpTlsServer {
         expected_alpn: &[u8],
         now_unix_secs: u64,
     ) -> Result<TcpPeerLink, TransportError> {
+        self.accept_with_clock(expected_alpn, || now_unix_secs)
+            .await
+    }
+
+    /// Accept the next authenticated `TCP / TLS 1.3` peer connection, evaluating `now_unix_secs`
+    /// after the asynchronous accept and TLS handshake complete.
+    pub async fn accept_with_clock<F>(
+        &self,
+        expected_alpn: &[u8],
+        now_unix_secs: F,
+    ) -> Result<TcpPeerLink, TransportError>
+    where
+        F: FnOnce() -> u64,
+    {
         let (stream, _) = self.listener.accept().await.map_err(|e| map_io_error(&e))?;
         stream
             .set_nodelay(self.config.tcp_nodelay)
@@ -125,11 +209,12 @@ impl TcpTlsServer {
         )
         .await
         .map_err(|_| TransportError::Timeout("TCP TLS server handshake timed out"))?
-        .map_err(|_| TransportError::HandshakeFailed("TCP TLS server handshake rejected"))?;
+        .map_err(|e| map_tcp_tls_handshake_error(&e, true))?;
 
+        let validated_now = now_unix_secs();
         let (_, server_conn) = tls_stream.get_ref();
         let tls_session =
-            extract_authenticated_session_with_alpn(server_conn, expected_alpn, now_unix_secs)?;
+            extract_authenticated_session_with_alpn(server_conn, expected_alpn, validated_now)?;
         Ok(TcpPeerLink::spawn_from_tls(
             tokio_rustls::TlsStream::Server(tls_stream),
             tls_session,
@@ -148,6 +233,32 @@ pub async fn connect_tcp_tls(
     now_unix_secs: u64,
     config: &TransportConfig,
 ) -> Result<TcpPeerLink, TransportError> {
+    connect_tcp_tls_with_clock(
+        remote,
+        local_cert,
+        policy,
+        server_hint_device_id,
+        expected_alpn,
+        || now_unix_secs,
+        config,
+    )
+    .await
+}
+
+/// Connect to a `TCP / TLS 1.3` peer enforcing `policy` and `TCP_NODELAY`, evaluating
+/// `now_unix_secs` after the asynchronous TCP connect and TLS handshake complete.
+pub async fn connect_tcp_tls_with_clock<F>(
+    remote: SocketAddr,
+    local_cert: &GeneratedDeviceCertificate,
+    policy: TlsPeerTrustPolicy,
+    server_hint_device_id: lumabridge_security::identity::DeviceId,
+    expected_alpn: &[u8],
+    now_unix_secs: F,
+    config: &TransportConfig,
+) -> Result<TcpPeerLink, TransportError>
+where
+    F: FnOnce() -> u64,
+{
     config.validate()?;
     let rustls_cfg = build_tls13_client_config(local_cert, policy)?;
     let connector = TlsConnector::from(rustls_cfg);
@@ -168,11 +279,12 @@ pub async fn connect_tcp_tls(
     )
     .await
     .map_err(|_| TransportError::Timeout("TCP TLS client handshake timed out"))?
-    .map_err(|_| TransportError::HandshakeFailed("TCP TLS client handshake rejected"))?;
+    .map_err(|e| map_tcp_tls_handshake_error(&e, false))?;
 
+    let validated_now = now_unix_secs();
     let (_, client_conn) = tls_stream.get_ref();
     let tls_session =
-        extract_authenticated_session_with_alpn(client_conn, expected_alpn, now_unix_secs)?;
+        extract_authenticated_session_with_alpn(client_conn, expected_alpn, validated_now)?;
     Ok(TcpPeerLink::spawn_from_tls(
         tokio_rustls::TlsStream::Client(tls_stream),
         tls_session,

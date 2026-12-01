@@ -42,7 +42,7 @@ use lumabridge_security::trust_store::{
 };
 use lumabridge_transport::config::{TransportConfig, TransportKind};
 use lumabridge_transport::connection::{
-    connect_client_link, ConnectionRegistry, MediaRxEvent, NegotiatedSessionInfo,
+    connect_client_link_with_clock, ConnectionRegistry, MediaRxEvent, NegotiatedSessionInfo,
     OperationalConnection, PairingConnection, PeerTransportLink, TransportServer,
 };
 use lumabridge_transport::error::TransportError;
@@ -482,14 +482,33 @@ impl LumaBridgeNode {
     where
         F: FnOnce(&PairingApprovalPrompt) -> HumanApprovalDecision,
     {
-        let link = connect_client_link(
+        self.pair_with_pin_with_clock(kind, remote, server_hint, pin, || now_unix, consent_cb)
+            .await
+    }
+
+    /// Execute Phase 1 SPAKE2 PIN pairing as initiator (`ALPN "lumabridge-pair/1"`),
+    /// evaluating `now_unix` after the asynchronous connect/handshake and on commit.
+    pub async fn pair_with_pin_with_clock<C, F>(
+        &self,
+        kind: TransportKind,
+        remote: SocketAddr,
+        server_hint: DeviceId,
+        pin: &PinSecret,
+        mut now_unix: C,
+        consent_cb: F,
+    ) -> Result<TrustedPeerRecord, NodeError>
+    where
+        C: FnMut() -> u64,
+        F: FnOnce(&PairingApprovalPrompt) -> HumanApprovalDecision,
+    {
+        let link = connect_client_link_with_clock(
             kind,
             remote,
             &self.cert,
             self.pairing_trust_policy(),
             server_hint,
             LUMABRIDGE_PAIR_ALPN_V1,
-            now_unix,
+            &mut now_unix,
             &self.config.transport_config,
         )
         .await?;
@@ -566,7 +585,9 @@ impl LumaBridgeNode {
         let prompt = init.approval_prompt()?;
         let decision = consent_cb(&prompt);
         let commit = init.apply_local_approval(decision)?;
-        let rec = self.trust_store.insert_approved_pairing(commit, now_unix)?;
+        let rec = self
+            .trust_store
+            .insert_approved_pairing(commit, now_unix())?;
         conn.close();
         Ok(rec)
     }
@@ -584,14 +605,32 @@ impl LumaBridgeNode {
     where
         F: FnOnce(&PairingApprovalPrompt) -> HumanApprovalDecision,
     {
-        let link = connect_client_link(
+        self.pair_with_qr_with_clock(kind, remote, ticket, || now_unix, consent_cb)
+            .await
+    }
+
+    /// Execute Phase 1 out-of-band QR pairing as initiator, evaluating `now_unix` after
+    /// the asynchronous connect/handshake and on QR auth/commit.
+    pub async fn pair_with_qr_with_clock<C, F>(
+        &self,
+        kind: TransportKind,
+        remote: SocketAddr,
+        ticket: &QrPairingTicket,
+        mut now_unix: C,
+        consent_cb: F,
+    ) -> Result<TrustedPeerRecord, NodeError>
+    where
+        C: FnMut() -> u64,
+        F: FnOnce(&PairingApprovalPrompt) -> HumanApprovalDecision,
+    {
+        let link = connect_client_link_with_clock(
             kind,
             remote,
             &self.cert,
             self.pairing_trust_policy(),
             ticket.acceptor_device_id,
             LUMABRIDGE_PAIR_ALPN_V1,
-            now_unix,
+            &mut now_unix,
             &self.config.transport_config,
         )
         .await?;
@@ -636,7 +675,7 @@ impl LumaBridgeNode {
             AuthMode::QrOutOfBand,
             expected_peer_epoch,
         )?;
-        let qr_auth = init.create_qr_auth(&self.identity, ticket, now_unix)?;
+        let qr_auth = init.create_qr_auth(&self.identity, ticket, now_unix())?;
         conn.send_pairing_message(&ControlMessage::PairQrAuth(qr_auth))
             .await?;
 
@@ -655,7 +694,9 @@ impl LumaBridgeNode {
         let prompt = init.approval_prompt()?;
         let decision = consent_cb(&prompt);
         let commit = init.apply_local_approval(decision)?;
-        let rec = self.trust_store.insert_approved_pairing(commit, now_unix)?;
+        let rec = self
+            .trust_store
+            .insert_approved_pairing(commit, now_unix())?;
         conn.close();
         Ok(rec)
     }
@@ -814,15 +855,40 @@ impl LumaBridgeNode {
         requested_perms: Permissions,
         now_unix: u64,
     ) -> Result<ActiveNodeSession, NodeError> {
+        self.connect_operational_session_with_clock(
+            kind,
+            remote,
+            peer_device_id,
+            displays,
+            requested_perms,
+            || now_unix,
+        )
+        .await
+    }
+
+    /// Connect and open a Phase 2 mTLS operational session as initiator (`ALPN "lumabridge/1"`),
+    /// evaluating `now_unix` after the asynchronous connect/handshake and on session authorization.
+    pub async fn connect_operational_session_with_clock<C>(
+        &self,
+        kind: TransportKind,
+        remote: SocketAddr,
+        peer_device_id: DeviceId,
+        displays: Vec<DisplayRequest>,
+        requested_perms: Permissions,
+        mut now_unix: C,
+    ) -> Result<ActiveNodeSession, NodeError>
+    where
+        C: FnMut() -> u64,
+    {
         let expected_role = self.config.role.opposite();
-        let link = connect_client_link(
+        let link = connect_client_link_with_clock(
             kind,
             remote,
             &self.cert,
             self.operational_pinned_trust_policy(peer_device_id),
             peer_device_id,
             LUMABRIDGE_ALPN_V1,
-            now_unix,
+            &mut now_unix,
             &self.config.transport_config,
         )
         .await?;
@@ -875,7 +941,7 @@ impl LumaBridgeNode {
             clamped_perms,
             self.config.policy_ctx,
             resp.session_id,
-            now_unix.saturating_add(self.config.session_ttl_secs),
+            now_unix().saturating_add(self.config.session_ttl_secs),
         )?;
         let resume_token = resp
             .resume_token
@@ -914,19 +980,47 @@ impl LumaBridgeNode {
         cursors: Vec<DisplayFrameCursor>,
         now_unix: u64,
     ) -> Result<(ActiveNodeSession, SessionResumeResponse), NodeError> {
+        self.resume_operational_session_with_clock(
+            kind,
+            remote,
+            peer_device_id,
+            session_id,
+            resume_token,
+            cursors,
+            || now_unix,
+        )
+        .await
+    }
+
+    /// Reconnect and perform channel-bound `SessionResumeRequest` rotation on a new TLS link,
+    /// evaluating `now_unix` after the asynchronous connect/handshake and on session authorization.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_operational_session_with_clock<C>(
+        &self,
+        kind: TransportKind,
+        remote: SocketAddr,
+        peer_device_id: DeviceId,
+        session_id: u64,
+        resume_token: &ResumeTokenSecret,
+        cursors: Vec<DisplayFrameCursor>,
+        mut now_unix: C,
+    ) -> Result<(ActiveNodeSession, SessionResumeResponse), NodeError>
+    where
+        C: FnMut() -> u64,
+    {
         let expected_role = self.config.role.opposite();
         let rec = self
             .trust_store
             .get_peer(peer_device_id)
             .ok_or(NodeError::Security(SecurityError::UntrustedDevice))?;
-        let link = connect_client_link(
+        let link = connect_client_link_with_clock(
             kind,
             remote,
             &self.cert,
             self.operational_pinned_trust_policy(peer_device_id),
             peer_device_id,
             LUMABRIDGE_ALPN_V1,
-            now_unix,
+            &mut now_unix,
             &self.config.transport_config,
         )
         .await?;
@@ -968,7 +1062,7 @@ impl LumaBridgeNode {
             rec.base_permissions,
             self.config.policy_ctx,
             resp.session_id,
-            now_unix.saturating_add(self.config.session_ttl_secs),
+            now_unix().saturating_add(self.config.session_ttl_secs),
         )?;
         let rotated = resp
             .rotated_resume_token
