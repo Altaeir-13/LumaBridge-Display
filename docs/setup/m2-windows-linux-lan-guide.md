@@ -69,7 +69,7 @@ Exemplo de arquivo de configuração persistente do receptor (`/etc/xdg/lumabrid
 role=receiver
 friendly_name=Arch-Hyprland-Display
 transport=quic-datagram
-bind_addr=0.0.0.0:4242
+bind_addr=0.0.0.0:0
 width=1920
 height=1080
 fps=60
@@ -79,6 +79,8 @@ vsync=true
 allow_sw_decode_fallback=false
 mdns=true
 ```
+
+> **Nota sobre `bind_addr`:** `lb_node_receiver_start` vincula tanto o listener de pareamento (`pair_srv`) quanto o listener operacional (`op_srv`) ao endereço informado em `bind_addr` / `--bind`. Por isso, utilize porta `0` (`0.0.0.0:0`) para que o SO atribua portas efêmeras distintas automaticamente (uma porta fixa não nula falha com `EADDRINUSE` / `LbStatus::Faulted`). Leia as portas atribuídas na linha `[LB-LINUX-RX] Ready ... pair=... op=...` ou via `--endpoint-out`.
 
 ### 3.1 Iniciar Receptor Linux (Wayland / X11 automático)
 
@@ -94,7 +96,7 @@ O receptor exibe no terminal o endereço de pareamento/sessão, um prefixo abrev
 
 ### 3.2 Iniciar Emissor Host Windows 11 apontando para a LAN
 
-**Modo recomendado (prompt interativo sem eco no console — sem passar segredos em `argv`):**
+**Modo obrigatório para pareamento LAN real (TTY interativo bilateral — prompt sem eco no console e confirmação `[y/N]`, sem `--lan-pin-stdin`):**
 
 ```powershell
 .\build\win-host\release\lumabridge-host-ffi-poc.exe `
@@ -109,15 +111,7 @@ O receptor exibe no terminal o endereço de pareamento/sessão, um prefixo abrev
   --lan-transport quic-datagram
 ```
 
-Alternativamente, para scripts/automação segura sem eco em argumentos, forneça o PIN via entrada padrão (`--lan-pin-stdin`):
-
-```powershell
-$pinFileContents | .\build\win-host\release\lumabridge-host-ffi-poc.exe `
-  --transport gpu --require-gpu-shared --nvenc --nvenc-bitrate-bps 15000000 `
-  --lan-remote 192.168.1.50 --lan-pair-port <PAIR_PORT> --lan-op-port <OP_PORT> `
-  --lan-peer-id <DEVICE_ID_HEX_64_CHARS> --lan-pin-stdin --lan-transport quic-datagram
-```
-
+> - **Atenção sobre TTY interativo bilateral (`stdin`):** em caminhos LAN reais, `PromptLocalHostPairingApproval` (`windows/host/M2LanStreamer.cpp`) e `PromptLocalReceiverPairingApproval` (`linux/receiver/src/main.cpp`) exigem `stdin` conectado a um terminal interativo (`_isatty` / `isatty != 0`) para a confirmação `[y/N]` após conferência de `attempt`, `peer_id` e `fingerprint`. O uso de `--lan-pin-stdin` com pipe/redirecionamento torna `stdin` não-interativo e provoca rejeição fechada do pareamento no host Windows. Omita `--lan-pin-stdin` em LAN real para digitar o PIN no prompt sem eco (`ENABLE_ECHO_INPUT` desabilitado) mantendo o TTY ativo.
 > - `--lan-peer-id` é recomendado sempre que o `device_id_hex` completo do receptor for obtido, adicionando pinning SPKI explícito junto ao pareamento SPAKE2.
 > - `--lan-pin` está **depreciado** para uso normal e emite aviso de segurança por expor o PIN em argumentos de processo; em CI sintético, `lumabridge_node` separa explicitamente `--ci-synthetic-pin` e `--rendezvous-in`.
 
@@ -134,7 +128,7 @@ Execute todas as etapas abaixo em ambiente físico dedicado com ambas as máquin
    - No Linux: confirme kernel/GPU, grupo `video`/`render`, `timedatectl status` (NTP sincronizado) e portas UDP/TCP disponíveis (`ss -tulnp`).
    - No Windows: confirme adaptador GPU NVIDIA ativo (`nvidia-smi`), versão do sistema operacional (`winver`), sincronização horária (`w32tm /query /status`), perfil/estado de firewall atual (`Get-NetFirewallProfile`) e ausência de alterações não autorizadas em BCD/Secure Boot/`TestSigning` (`bcdedit /enum` / `Confirm-SecureBootUEFI`).
 3. **Verificação nativa `VA-API`:** no receptor Linux, execute `vainfo` confirmando `VAProfileH264High` (`VAEntrypointVLD`) em `/dev/dri/renderD128` (ou `--vaapi-device`). Nas execuções físicas deste roteiro, **omita `--allow-sw-fallback`** para garantir falha fechada caso hardware decode não inicialize.
-4. **Pareamento autenticado (`SPAKE2` + `mTLS`) com consentimento bilateral:** inicie `lumabridge-linux-receiver` em terminal interativo (`TTY`) com `--config` persistente e opcionalmente `--endpoint-out ./rdv.txt` (`0600`); leia `pair_addr`, `op_addr`, `device_id_hex` (64 hex chars) e `pin` apenas para digitação manual no prompt sem eco do host Windows (ou `--lan-pin-stdin`), e confirme `[y/N]` em ambos os terminais após conferir `attempt`, `peer_id` e `fingerprint`.
+4. **Pareamento autenticado (`SPAKE2` + `mTLS`) com consentimento bilateral:** inicie `lumabridge-linux-receiver` em terminal interativo (`TTY`) com `--bind 0.0.0.0:0` (ou `--config` com `bind_addr=0.0.0.0:0`) e opcionalmente `--endpoint-out ./rdv.txt` (`0600`); leia `pair_addr`, `op_addr`, `device_id_hex` (64 hex chars) e `pin` apenas para digitação manual no prompt sem eco do host Windows (sem `--lan-pin-stdin`, preservando o TTY), e confirme `[y/N]` em ambos os terminais após conferir `attempt`, `peer_id` e `fingerprint`.
 5. **Monitor virtual real (`IddCx`) em estação Windows autorizada:** seguindo [`windows-idd-driver-packaging.md`](./windows-idd-driver-packaging.md) e [`windows-idd-functional-validation.md`](./windows-idd-functional-validation.md), confirme o monitor virtual `1920×1080 @ 60 Hz` em Configurações de Vídeo, execute `lumabridge-host-ffi-poc.exe` com `--transport gpu --require-gpu-shared --nvenc`, e arraste uma janela real com movimento contínuo para a tela estendida.
 6. **Teste sustentado `1080p60` (`Wayland/Hyprland` e `X11`):** execute por **`>= 60 s`** primeiro em sessão `Wayland` (ex.: `Hyprland`) e repita em sessão `X11`, alternando **`F12` (`BRIDGE_TERMINAL`)** e inspecionando `rx-telemetry.json`. Verifique `MeasurementOrigin` (`encode`, `decode` como `"measured"`, `clock_sync_origin: "measured"`, `network`/`end_to_end` como `"estimated"`), `p50`/`p95`/`p99` (`p95 <= 100 ms` esperado em Ethernet), CPU, GPU, RAM e VRAM.
 
