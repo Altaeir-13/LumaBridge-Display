@@ -11,7 +11,7 @@ use crate::metrics::{BitrateAdvisor, CongestionSnapshot};
 use crate::mtu::compute_packet_budget;
 use crate::queue::{EnqueueOutcome, MediaTxScheduler, OutboundVideoFrame, TokenBucketPacer};
 use crate::quic::{QuicPeerLink, QuicTransportEndpoint};
-use crate::tcp::{connect_tcp_tls, TcpPeerLink, TcpTlsServer};
+use crate::tcp::{connect_tcp_tls_with_clock, TcpPeerLink, TcpTlsServer};
 use lumabridge_protocol::cbor::{CborDecodeMode, CborDecodeOptions, UnknownFieldPolicy};
 use lumabridge_protocol::control::{
     CloseReasonCode, ControlMessage, DisplayFrameCursor, ErrorNotice, Hello, HelloAck,
@@ -262,16 +262,30 @@ impl TransportServer {
         expected_alpn: &[u8],
         now_unix_secs: u64,
     ) -> Result<PeerTransportLink, TransportError> {
+        self.accept_link_with_clock(expected_alpn, || now_unix_secs)
+            .await
+    }
+
+    /// Accept the next authenticated peer link matching `expected_alpn`, evaluating
+    /// `now_unix_secs` after the asynchronous accept and TLS handshake complete.
+    pub async fn accept_link_with_clock<F>(
+        &self,
+        expected_alpn: &[u8],
+        now_unix_secs: F,
+    ) -> Result<PeerTransportLink, TransportError>
+    where
+        F: FnOnce() -> u64,
+    {
         match self {
             Self::Quic(ep) => {
-                let link = ep.accept(expected_alpn, now_unix_secs).await?;
+                let link = ep.accept_with_clock(expected_alpn, now_unix_secs).await?;
                 Ok(PeerTransportLink::Quic {
                     link: Arc::new(link),
                     kind: ep.kind(),
                 })
             }
             Self::Tcp(srv) => {
-                let link = srv.accept(expected_alpn, now_unix_secs).await?;
+                let link = srv.accept_with_clock(expected_alpn, now_unix_secs).await?;
                 Ok(PeerTransportLink::Tcp(Arc::new(link)))
             }
         }
@@ -296,6 +310,35 @@ pub async fn connect_client_link(
     now_unix_secs: u64,
     config: &TransportConfig,
 ) -> Result<PeerTransportLink, TransportError> {
+    connect_client_link_with_clock(
+        kind,
+        remote,
+        local_cert,
+        policy,
+        server_hint_device_id,
+        expected_alpn,
+        || now_unix_secs,
+        config,
+    )
+    .await
+}
+
+/// Connect client link for `kind` enforcing `policy`, evaluating `now_unix_secs` after the
+/// asynchronous connect and TLS handshake complete.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_client_link_with_clock<F>(
+    kind: TransportKind,
+    remote: SocketAddr,
+    local_cert: &GeneratedDeviceCertificate,
+    policy: TlsPeerTrustPolicy,
+    server_hint_device_id: DeviceId,
+    expected_alpn: &[u8],
+    now_unix_secs: F,
+    config: &TransportConfig,
+) -> Result<PeerTransportLink, TransportError>
+where
+    F: FnOnce() -> u64,
+{
     match kind {
         TransportKind::QuicDatagram | TransportKind::QuicStream => {
             let mut c = config.clone();
@@ -307,7 +350,7 @@ pub async fn connect_client_link(
             };
             let ep = QuicTransportEndpoint::bind_client(bind_addr, local_cert, policy, c)?;
             let link = ep
-                .connect(remote, server_hint_device_id, expected_alpn, now_unix_secs)
+                .connect_with_clock(remote, server_hint_device_id, expected_alpn, now_unix_secs)
                 .await?;
             Ok(PeerTransportLink::Quic {
                 link: Arc::new(link),
@@ -315,7 +358,7 @@ pub async fn connect_client_link(
             })
         }
         TransportKind::TcpTls => {
-            let link = connect_tcp_tls(
+            let link = connect_tcp_tls_with_clock(
                 remote,
                 local_cert,
                 policy,

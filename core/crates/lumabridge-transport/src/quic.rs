@@ -26,6 +26,60 @@ use tokio::task::JoinHandle;
 
 const MAX_INBOUND_UNI_STREAMS: usize = 8;
 
+fn map_quic_handshake_error(err: &quinn::ConnectionError, server: bool) -> TransportError {
+    match err {
+        quinn::ConnectionError::TimedOut => TransportError::Timeout(if server {
+            "QUIC server handshake timed out"
+        } else {
+            "QUIC handshake timed out"
+        }),
+        quinn::ConnectionError::TransportError(te) => {
+            let code = u64::from(te.code);
+            match code {
+                // TLS 1.3 alert codes carried in QUIC CRYPTO_ERROR (0x0100 + alert).
+                0x012c => TransportError::Revoked,
+                0x012d => TransportError::Security(
+                    lumabridge_security::error::SecurityError::CertificateExpired,
+                ),
+                0x0130 => TransportError::Security(
+                    lumabridge_security::error::SecurityError::UntrustedDevice,
+                ),
+                0x012a | 0x012e => TransportError::Security(
+                    lumabridge_security::error::SecurityError::CertificateValidation(
+                        "peer certificate rejected during QUIC TLS handshake",
+                    ),
+                ),
+                0x0178 => TransportError::Security(
+                    lumabridge_security::error::SecurityError::AlpnMismatch,
+                ),
+                _ if te.reason.contains("pinned device_id") => TransportError::Security(
+                    lumabridge_security::error::SecurityError::IdentityMismatch(
+                        "peer certificate device_id does not match pinned device_id",
+                    ),
+                ),
+                _ => TransportError::HandshakeFailed(if server {
+                    "QUIC server handshake rejected"
+                } else {
+                    "QUIC handshake rejected"
+                }),
+            }
+        }
+        quinn::ConnectionError::ApplicationClosed(_)
+        | quinn::ConnectionError::ConnectionClosed(_)
+        | quinn::ConnectionError::LocallyClosed
+        | quinn::ConnectionError::Reset => TransportError::ConnectionClosed(if server {
+            "QUIC server handshake connection closed"
+        } else {
+            "QUIC handshake connection closed"
+        }),
+        _ => TransportError::HandshakeFailed(if server {
+            "QUIC server handshake rejected"
+        } else {
+            "QUIC handshake rejected"
+        }),
+    }
+}
+
 /// Wrapper holding a `quinn::Endpoint` and transport policy for QUIC client/server operation.
 pub struct QuicTransportEndpoint {
     endpoint: quinn::Endpoint,
@@ -86,6 +140,24 @@ impl QuicTransportEndpoint {
         expected_alpn: &[u8],
         now_unix_secs: u64,
     ) -> Result<QuicPeerLink, TransportError> {
+        self.connect_with_clock(remote, server_hint_device_id, expected_alpn, || {
+            now_unix_secs
+        })
+        .await
+    }
+
+    /// Connect to `remote` expecting `expected_alpn`, evaluating `now_unix_secs` after the
+    /// asynchronous connect and TLS 1.3 handshake complete.
+    pub async fn connect_with_clock<F>(
+        &self,
+        remote: SocketAddr,
+        server_hint_device_id: lumabridge_security::identity::DeviceId,
+        expected_alpn: &[u8],
+        now_unix_secs: F,
+    ) -> Result<QuicPeerLink, TransportError>
+    where
+        F: FnOnce() -> u64,
+    {
         let sni = canonical_server_name_for_device(server_hint_device_id)?;
         let sni_str = sni.to_str().into_owned();
         let connecting = self
@@ -98,9 +170,10 @@ impl QuicTransportEndpoint {
         )
         .await
         .map_err(|_| TransportError::Timeout("QUIC handshake timed out"))?
-        .map_err(|_| TransportError::HandshakeFailed("QUIC handshake rejected"))?;
+        .map_err(|e| map_quic_handshake_error(&e, false))?;
 
-        let tls_session = extract_authenticated_quic_session(&conn, expected_alpn, now_unix_secs)?;
+        let validated_now = now_unix_secs();
+        let tls_session = extract_authenticated_quic_session(&conn, expected_alpn, validated_now)?;
         Ok(QuicPeerLink::new(conn, tls_session, &self.config))
     }
 
@@ -110,6 +183,20 @@ impl QuicTransportEndpoint {
         expected_alpn: &[u8],
         now_unix_secs: u64,
     ) -> Result<QuicPeerLink, TransportError> {
+        self.accept_with_clock(expected_alpn, || now_unix_secs)
+            .await
+    }
+
+    /// Accept the next authenticated QUIC peer connection matching `expected_alpn`,
+    /// evaluating `now_unix_secs` after the asynchronous accept and handshake complete.
+    pub async fn accept_with_clock<F>(
+        &self,
+        expected_alpn: &[u8],
+        now_unix_secs: F,
+    ) -> Result<QuicPeerLink, TransportError>
+    where
+        F: FnOnce() -> u64,
+    {
         let incoming = self
             .endpoint
             .accept()
@@ -124,9 +211,10 @@ impl QuicTransportEndpoint {
         )
         .await
         .map_err(|_| TransportError::Timeout("QUIC server handshake timed out"))?
-        .map_err(|_| TransportError::HandshakeFailed("QUIC server handshake rejected"))?;
+        .map_err(|e| map_quic_handshake_error(&e, true))?;
 
-        let tls_session = extract_authenticated_quic_session(&conn, expected_alpn, now_unix_secs)?;
+        let validated_now = now_unix_secs();
+        let tls_session = extract_authenticated_quic_session(&conn, expected_alpn, validated_now)?;
         Ok(QuicPeerLink::new(conn, tls_session, &self.config))
     }
 
