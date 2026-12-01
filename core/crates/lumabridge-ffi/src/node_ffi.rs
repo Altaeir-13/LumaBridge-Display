@@ -1743,6 +1743,9 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                                 .await
                             {
                                 Ok(Some(ev)) => {
+                                    if let Ok(mut g) = queue_bg.0.lock() {
+                                        g.telemetry = Some(session.telemetry_summary());
+                                    }
                                     push_media_event(ev, session.session_id(), drain_us);
                                 }
                                 Ok(None) | Err(_) => break,
@@ -1783,7 +1786,12 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                     .poll_media_event(Duration::from_millis(8), now_us)
                     .await
                 {
-                    Ok(Some(ev)) => push_media_event(ev, session.session_id(), now_us),
+                    Ok(Some(ev)) => {
+                        if let Ok(mut g) = queue_bg.0.lock() {
+                            g.telemetry = Some(session.telemetry_summary());
+                        }
+                        push_media_event(ev, session.session_id(), now_us);
+                    }
                     Ok(None) => {}
                     Err(NodeError::Transport(TransportError::ConnectionClosed(_))) => {
                         push_rx_event(
