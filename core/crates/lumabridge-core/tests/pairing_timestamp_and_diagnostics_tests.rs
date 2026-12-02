@@ -702,3 +702,163 @@ async fn synchronous_consent_approval_past_pin_window_is_rejected_without_trust_
         "host must not commit trust after PairCancel(Timeout)"
     );
 }
+
+#[tokio::test]
+async fn pre_spake2_delay_plus_synchronous_consent_past_pin_window_rejected_without_trust_commit() {
+    use lumabridge_protocol::control::{AuthMode, ControlMessage, PairCancelReason, PairHello};
+    use lumabridge_protocol::version::{LBWP_PROTOCOL_MAJOR, LBWP_PROTOCOL_MINOR};
+    use lumabridge_security::certificate::generate_self_signed_device_cert;
+    use lumabridge_security::identity::IdentityKeyPair;
+    use lumabridge_security::pairing::PairingInitiator;
+    use lumabridge_security::tls::TlsPeerTrustPolicy;
+    use lumabridge_security::trust_store::InMemoryTrustStore;
+    use lumabridge_transport::connection::{connect_client_link_with_clock, PairingConnection};
+
+    let t_now = now_unix();
+    let rx = Arc::new(make_node_at(
+        PeerRole::Controller,
+        "RxPreSpakeConsent",
+        TransportKind::TcpTls,
+        t_now,
+    ));
+    let mut rng = CheckedOsCryptoRng::preflight().expect("rng");
+    let pin_win = PinPairingWindow::new();
+    // Opened at 0s -> expires_at_secs = 90s (PIN_TTL_SECS).
+    let pin = pin_win.open_with_new_pin(&mut rng, 0).expect("pin");
+    let pair_srv = rx
+        .bind_server(
+            TransportKind::TcpTls,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            true,
+        )
+        .await
+        .expect("bind");
+    let pair_addr = pair_srv.local_addr().expect("addr");
+
+    let rx_bg = Arc::clone(&rx);
+    let srv_task = tokio::spawn(async move {
+        let link = pair_srv
+            .accept_link_with_clock(LUMABRIDGE_PAIR_ALPN_V1, now_unix)
+            .await
+            .expect("accept");
+        // Attempt enters at 88s (2s remaining). Neither the 1.6s pre-SPAKE2 delay alone (89.6s)
+        // nor the 1.6s consent delay alone (89.6s) exceeds 90s, but combined 3.2s -> 91.2s > 90s!
+        let res = rx_bg
+            .accept_pairing_over_link(link, Some(&pin_win), None, now_unix(), 88_000, |p| {
+                std::thread::sleep(std::time::Duration::from_millis(1_600));
+                HumanApprovalDecision::Approve {
+                    pairing_attempt_id: p.pairing_attempt_id,
+                    peer_device_id: p.peer_device_id,
+                    granted_base_perms: Permissions::EXTEND_DISPLAY,
+                }
+            })
+            .await;
+        pair_srv.close();
+        res
+    });
+
+    let client_id = IdentityKeyPair::generate(&mut rng).expect("client identity");
+    let client_cert = generate_self_signed_device_cert(
+        &client_id,
+        t_now.saturating_sub(60),
+        t_now.saturating_add(3600),
+    )
+    .expect("client cert");
+    let client_dev_id = client_id.device_id();
+
+    let link = connect_client_link_with_clock(
+        TransportKind::TcpTls,
+        pair_addr,
+        &client_cert,
+        TlsPeerTrustPolicy::Pairing {
+            trust_store: Arc::new(InMemoryTrustStore::new()),
+        },
+        rx.device_id(),
+        LUMABRIDGE_PAIR_ALPN_V1,
+        now_unix,
+        &TransportConfig {
+            kind: TransportKind::TcpTls,
+            ..TransportConfig::default()
+        },
+    )
+    .await
+    .expect("client connect");
+    let conn = PairingConnection::from_link(
+        link,
+        TransportConfig {
+            kind: TransportKind::TcpTls,
+            ..TransportConfig::default()
+        },
+        true,
+    )
+    .expect("pairing conn");
+
+    // Pre-SPAKE2 delay AFTER accept_pairing_over_link started (before PairHello).
+    tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+
+    conn.send_pairing_message(&ControlMessage::PairHello(PairHello {
+        protocol_major: LBWP_PROTOCOL_MAJOR,
+        protocol_minor: LBWP_PROTOCOL_MINOR,
+        auth_mode: AuthMode::PinSpake2,
+        device_id: *client_dev_id.as_bytes(),
+        spki_ed25519: client_id.public_identity().spki_der().to_vec(),
+        friendly_name: String::from("ClientPreDelay"),
+    }))
+    .await
+    .expect("send PairHello");
+
+    let ControlMessage::PairHello(peer_hello) =
+        conn.recv_pairing_message().await.expect("recv PairHello")
+    else {
+        panic!("expected PairHello");
+    };
+    let mut init = PairingInitiator::start_with_expected_peer_epoch(
+        42,
+        &client_id,
+        PeerRole::Host,
+        &peer_hello,
+        conn.tls_session(),
+        AuthMode::PinSpake2,
+        0,
+    )
+    .expect("init");
+    let p_a = init.begin_spake2(&pin, &mut rng).expect("begin_spake2");
+    conn.send_pairing_message(&ControlMessage::PairSpakeMsg(p_a))
+        .await
+        .expect("send p_a");
+    let ControlMessage::PairSpakeMsg(p_b) = conn.recv_pairing_message().await.expect("recv p_b")
+    else {
+        panic!("expected PairSpakeMsg p_b");
+    };
+    let c_a = init
+        .finish_spake2_and_emit_confirmation(&p_b)
+        .expect("finish_spake2");
+    conn.send_pairing_message(&ControlMessage::PairSpakeMsg(c_a))
+        .await
+        .expect("send c_a");
+    let ControlMessage::PairSpakeMsg(c_b) = conn.recv_pairing_message().await.expect("recv c_b")
+    else {
+        panic!("expected PairSpakeMsg c_b");
+    };
+    init.verify_spake2_peer_confirmation(&c_b)
+        .expect("verify c_b");
+
+    match conn.recv_pairing_message().await.expect("recv cancel") {
+        ControlMessage::PairCancel(cancel) => {
+            assert_eq!(cancel.reason_code, PairCancelReason::Timeout);
+        }
+        other => panic!("expected PairCancel(Timeout), got {other:?}"),
+    }
+    conn.close();
+
+    let srv_err = srv_task
+        .await
+        .expect("srv join")
+        .expect_err("receiver must reject cumulative pre-SPAKE2 + consent delay past 90s");
+    let srv_diag = classify_connection_error(ConnectionFailurePhase::Pairing, &srv_err);
+    assert_eq!(srv_diag.category, ConnectionFailureCategory::PinExpired);
+    assert!(
+        rx.trust_store().get_peer(client_dev_id).is_none(),
+        "receiver must not commit trust after cumulative delay past PIN_TTL_SECS"
+    );
+}
