@@ -202,6 +202,7 @@ set -g __lb_rule_op "$rule_op"
 set -g __lb_owns_pair 0
 set -g __lb_owns_op 0
 set -g __lb_cleanup_done 0
+set -g __lb_sig_aborted 0
 
 function __lb_cleanup_fw --no-scope-shadowing
     if test $__lb_cleanup_done -eq 1
@@ -241,6 +242,7 @@ function __lb_on_exit --on-event fish_exit
 end
 
 function __lb_on_sig --on-signal INT --on-signal TERM --on-signal HUP --on-signal QUIT
+    set -g __lb_sig_aborted 130
     __lb_cleanup_fw
     exit 130
 end
@@ -293,6 +295,9 @@ env LUMABRIDGE_CORRELATION_ID="$corr_id" LUMABRIDGE_DIAG_LOG_PATH="$diag_log" "$
     --overlay \
     --json-report "$rx_json"
 set -l rx_rc $status
+if test $__lb_sig_aborted -ne 0
+    set rx_rc $__lb_sig_aborted
+end
 
 __lb_cleanup_fw
 

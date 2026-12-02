@@ -184,7 +184,7 @@ def run_fish_in_pty(cmd: list[str], env: dict[str, str], send_signal: int | None
     t0 = time.monotonic()
     while True:
         if send_signal is not None and not sent_sig and (time.monotonic() - t0) > 0.35:
-            os.kill(proc.pid, send_signal)
+            os.killpg(proc.pid, send_signal)
             sent_sig = True
         rlist, _, _ = select.select([master_fd], [], [], 0.05)
         if master_fd in rlist:
