@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Integrated M2 Linux Receiver Diagnostic & Firewalld Harness (Fish shell)
-# - Prepares route/ARP/UTC/port/TTY/Firewalld checks BEFORE starting the receiver (0s of 90s PIN window consumed).
+# - Prepares route/ARP/UTC/port/TTY/artifact-SHA-256/Firewalld checks BEFORE starting the receiver (0s of 90s PIN window consumed).
+# - Verifies optional expected SHA-256 hashes for lumabridge-linux-receiver and liblumabridge_ffi.so before mutating Firewalld.
 # - Auto-detects effective Firewalld zone of egress interface and rejects zone mismatches.
 # - Installs temporary runtime-only Firewalld rich rules for <peer-ip>/32 on pair_port & op_port with --timeout (never --permanent).
-# - Tracks per-rule ownership so pre-existing rules are NEVER removed, partial failures roll back cleanly,
-#   and INT/TERM/HUP/QUIT/fish_exit clean up owned rules and verify removal.
+# - Tracks per-rule ownership and uses tri-state query checking (present / confirmed-absent / query-error) so query errors are
+#   never misclassified as rule absence or verified removal; automatic --timeout acts as residual protection.
 # - Sets LUMABRIDGE_CORRELATION_ID and LUMABRIDGE_DIAG_LOG_PATH so [LB-FFI][STATE]/[DIAG] are recorded without PINs/secrets.
 
 set -l peer_ip ""
@@ -15,6 +16,10 @@ set -l zone ""
 set -l fw_timeout 300
 set -l corr_id ""
 set -l receiver_bin "./build-rx-release/lumabridge-linux-receiver"
+set -l ffi_lib ""
+set -l expected_rx_sha ""
+set -l expected_ffi_sha ""
+set -l expected_commit ""
 set -l out_dir ""
 set -l dry_run 0
 
@@ -46,13 +51,25 @@ while test $i -le $argc
         case --receiver-bin
             set i (math $i + 1)
             set receiver_bin $argv[$i]
+        case --ffi-lib
+            set i (math $i + 1)
+            set ffi_lib $argv[$i]
+        case --expected-receiver-sha256
+            set i (math $i + 1)
+            set expected_rx_sha $argv[$i]
+        case --expected-ffi-sha256
+            set i (math $i + 1)
+            set expected_ffi_sha $argv[$i]
+        case --expected-commit-sha
+            set i (math $i + 1)
+            set expected_commit $argv[$i]
         case --out-dir
             set i (math $i + 1)
             set out_dir $argv[$i]
         case --dry-run
             set dry_run 1
         case -h --help
-            echo "Usage: fish scripts/m2/Invoke-M2LinuxReceiverHarness.fish --peer-ip <WIN_IP> [--bind-ip <RX_IP>] [--pair-port 42421] [--transport quic-datagram|quic-stream|tcp-tls] [--zone <fw_zone>] [--fw-timeout 300] [--correlation-id <id>] [--receiver-bin <path>] [--out-dir <dir>] [--dry-run]"
+            echo "Usage: fish scripts/m2/Invoke-M2LinuxReceiverHarness.fish --peer-ip <WIN_IP> [--bind-ip <RX_IP>] [--pair-port 42421] [--transport quic-datagram|quic-stream|tcp-tls] [--zone <fw_zone>] [--fw-timeout 300] [--correlation-id <id>] [--receiver-bin <path>] [--ffi-lib <path>] [--expected-receiver-sha256 <64hex>] [--expected-ffi-sha256 <64hex>] [--expected-commit-sha <40hex>] [--out-dir <dir>] [--dry-run]"
             exit 0
         case '*'
             echo "[M2-RX-HARNESS] Unknown argument: $argv[$i]" >&2
@@ -83,6 +100,21 @@ end
 
 if not string match -rq '^[0-9]+$' -- "$fw_timeout"; or test $fw_timeout -lt 60 -o $fw_timeout -gt 1800
     echo "[M2-RX-HARNESS] --fw-timeout must be in 60..1800 seconds." >&2
+    exit 2
+end
+
+if test -n "$expected_rx_sha"; and not string match -rq '^[0-9a-fA-F]{64}$' -- "$expected_rx_sha"
+    echo "[M2-RX-HARNESS] --expected-receiver-sha256 must be 64 hex chars." >&2
+    exit 2
+end
+
+if test -n "$expected_ffi_sha"; and not string match -rq '^[0-9a-fA-F]{64}$' -- "$expected_ffi_sha"
+    echo "[M2-RX-HARNESS] --expected-ffi-sha256 must be 64 hex chars." >&2
+    exit 2
+end
+
+if test -n "$expected_commit"; and not string match -rq '^[0-9a-fA-F]{40}$' -- "$expected_commit"
+    echo "[M2-RX-HARNESS] --expected-commit-sha must be 40 hex chars." >&2
     exit 2
 end
 
@@ -128,6 +160,48 @@ if test $dry_run -eq 0 -a ! -x "$receiver_bin"
     exit 1
 end
 
+# F16: Resolve and validate artifact SHA-256 hashes BEFORE mutating Firewalld
+set -l rx_sha256 ""
+set -l ffi_sha256 ""
+set -l artifact_verified "false"
+if test -x "$receiver_bin"
+    set rx_sha256 (sha256sum "$receiver_bin" 2>/dev/null | awk '{print tolower($1)}')
+    if test -z "$rx_sha256"
+        echo "[M2-RX-HARNESS] Failed computing SHA-256 for receiver binary '$receiver_bin'." >&2
+        exit 1
+    end
+    if test -z "$ffi_lib"; and command -q ldd
+        set ffi_lib (ldd "$receiver_bin" 2>/dev/null | awk '/liblumabridge_ffi\.so/ {for(i=1;i<=NF;i++) if($i ~ /^\//){print $i; exit}}')
+    end
+end
+if test -n "$ffi_lib"
+    if not test -f "$ffi_lib"
+        echo "[M2-RX-HARNESS] FFI library not found: '$ffi_lib'." >&2
+        exit 1
+    end
+    set ffi_sha256 (sha256sum "$ffi_lib" 2>/dev/null | awk '{print tolower($1)}')
+    if test -z "$ffi_sha256"
+        echo "[M2-RX-HARNESS] Failed computing SHA-256 for FFI library '$ffi_lib'." >&2
+        exit 1
+    end
+end
+if test -n "$expected_rx_sha"
+    set -l exp_rx_lower (string lower -- "$expected_rx_sha")
+    if test "$rx_sha256" != "$exp_rx_lower"
+        echo "[M2-RX-HARNESS] Receiver SHA-256 mismatch: expected=$exp_rx_lower actual=$rx_sha256" >&2
+        exit 1
+    end
+    set artifact_verified "true"
+end
+if test -n "$expected_ffi_sha"
+    set -l exp_ffi_lower (string lower -- "$expected_ffi_sha")
+    if test -z "$ffi_sha256" -o "$ffi_sha256" != "$exp_ffi_lower"
+        echo "[M2-RX-HARNESS] liblumabridge_ffi.so SHA-256 mismatch: expected=$exp_ffi_lower actual=$ffi_sha256" >&2
+        exit 1
+    end
+    set artifact_verified "true"
+end
+
 if test -z "$out_dir"
     set -l utc_tag (date -u +"%Y%m%dT%H%M%SZ")
     set out_dir "/tmp/lumabridge-m2-diag-$utc_tag"
@@ -160,7 +234,7 @@ if test -n "$zone" -a "$zone" != "$effective_zone"
 end
 
 echo "[M2-RX-HARNESS] Corr=$corr_id Pre-flight UTC: "(date -u +"%Y-%m-%dT%H:%M:%SZ | Unix=%s")
-echo "[M2-RX-HARNESS] Iface=$iface Zone=$effective_zone Bind=$bind_ip PairPort=$pair_port OpPort=$op_port Proto=$fw_proto Transport=$transport Peer=$peer_ip/32 FwTimeout=$fw_timeout"s
+echo "[M2-RX-HARNESS] Iface=$iface Zone=$effective_zone Bind=$bind_ip PairPort=$pair_port OpPort=$op_port Proto=$fw_proto Transport=$transport Peer=$peer_ip/32 FwTimeout=$fw_timeout"s" ArtifactVerified=$artifact_verified"
 echo "[M2-RX-HARNESS] OutDir=$out_dir"
 
 begin
@@ -176,6 +250,14 @@ begin
     echo "op_port=$op_port"
     echo "proto=$fw_proto"
     echo "fw_timeout=$fw_timeout"
+    echo "expected_commit_sha=$expected_commit"
+    echo "receiver_bin=$receiver_bin"
+    echo "receiver_sha256=$rx_sha256"
+    echo "expected_receiver_sha256=$expected_rx_sha"
+    echo "ffi_lib_path=$ffi_lib"
+    echo "ffi_sha256=$ffi_sha256"
+    echo "expected_ffi_sha256=$expected_ffi_sha"
+    echo "artifact_hashes_verified=$artifact_verified"
     printf '%s\n' "$route_out"
     ip neigh show "$peer_ip" 2>&1
     echo "firewalld_state=$fw_state"
@@ -197,12 +279,38 @@ set -g __lb_fw_peer "$peer_ip"
 set -g __lb_fw_proto "$fw_proto"
 set -g __lb_fw_pair_port "$pair_port"
 set -g __lb_fw_op_port "$op_port"
+set -g __lb_fw_timeout "$fw_timeout"
+set -g __lb_out_dir "$out_dir"
 set -g __lb_rule_pair "$rule_pair"
 set -g __lb_rule_op "$rule_op"
 set -g __lb_owns_pair 0
 set -g __lb_owns_op 0
 set -g __lb_cleanup_done 0
 set -g __lb_sig_aborted 0
+
+# Tri-state Firewalld rich-rule query (F15):
+#   0 = rule confirmed present (exit 0, stdout == "yes", empty stderr)
+#   1 = rule confirmed absent (exit 1, stdout == "no", empty stderr)
+#   2 = query failed / unknown state (any other exit code, unexpected stdout, or non-empty stderr)
+function __lb_query_rich_rule --argument-names q_zone q_rule
+    set -l out_f "$__lb_out_dir/.fw_query.out"
+    set -l err_f "$__lb_out_dir/.fw_query.err"
+    sudo firewall-cmd --zone="$q_zone" --query-rich-rule="$q_rule" >"$out_f" 2>"$err_f"
+    set -l rc $status
+    set -l q_out (cat "$out_f" 2>/dev/null | string trim)
+    set -l q_err (cat "$err_f" 2>/dev/null | string trim)
+    rm -f "$out_f" "$err_f"
+    if test -n "$q_err"
+        return 2
+    end
+    if test $rc -eq 0 -a "$q_out" = "yes"
+        return 0
+    end
+    if test $rc -eq 1 -a "$q_out" = "no"
+        return 1
+    end
+    return 2
+end
 
 function __lb_cleanup_fw --no-scope-shadowing
     if test $__lb_cleanup_done -eq 1
@@ -219,20 +327,31 @@ function __lb_cleanup_fw --no-scope-shadowing
     if test $__lb_owns_op -eq 1
         sudo firewall-cmd --zone="$__lb_fw_zone" --remove-rich-rule="$__lb_rule_op" >/dev/null 2>&1
     end
-    set -l rem_err 0
+    set -l residual 0
+    set -l unknown 0
     if test $__lb_owns_pair -eq 1
-        if sudo firewall-cmd --zone="$__lb_fw_zone" --query-rich-rule="$__lb_rule_pair" >/dev/null 2>&1
-            echo "[M2-RX-HARNESS] WARNING: Residual pair_port rule still present ($__lb_fw_pair_port/$__lb_fw_proto)." >&2
-            set rem_err 1
+        __lb_query_rich_rule "$__lb_fw_zone" "$__lb_rule_pair"
+        set -l qrc $status
+        if test $qrc -eq 0
+            echo "[M2-RX-HARNESS] WARNING: firewall_cleanup_residual_rule pair_port=$__lb_fw_pair_port/$__lb_fw_proto (automatic --timeout=$__lb_fw_timeout"s" residual protection active)." >&2
+            set residual 1
+        else if test $qrc -eq 2
+            echo "[M2-RX-HARNESS] WARNING: firewall_cleanup_state_unknown pair_port=$__lb_fw_pair_port/$__lb_fw_proto (query failed; automatic --timeout=$__lb_fw_timeout"s" residual protection active)." >&2
+            set unknown 1
         end
     end
     if test $__lb_owns_op -eq 1
-        if sudo firewall-cmd --zone="$__lb_fw_zone" --query-rich-rule="$__lb_rule_op" >/dev/null 2>&1
-            echo "[M2-RX-HARNESS] WARNING: Residual op_port rule still present ($__lb_fw_op_port/$__lb_fw_proto)." >&2
-            set rem_err 1
+        __lb_query_rich_rule "$__lb_fw_zone" "$__lb_rule_op"
+        set -l qrc $status
+        if test $qrc -eq 0
+            echo "[M2-RX-HARNESS] WARNING: firewall_cleanup_residual_rule op_port=$__lb_fw_op_port/$__lb_fw_proto (automatic --timeout=$__lb_fw_timeout"s" residual protection active)." >&2
+            set residual 1
+        else if test $qrc -eq 2
+            echo "[M2-RX-HARNESS] WARNING: firewall_cleanup_state_unknown op_port=$__lb_fw_op_port/$__lb_fw_proto (query failed; automatic --timeout=$__lb_fw_timeout"s" residual protection active)." >&2
+            set unknown 1
         end
     end
-    if test $rem_err -eq 0
+    if test $residual -eq 0 -a $unknown -eq 0
         echo "[M2-RX-HARNESS] Owned temporary Firewalld rules verified removed."
     end
 end
@@ -248,7 +367,12 @@ function __lb_on_sig --on-signal INT --on-signal TERM --on-signal HUP --on-signa
 end
 
 # Query pre-existing rules so we never remove rules owned by prior admin setup.
-if sudo firewall-cmd --zone="$effective_zone" --query-rich-rule="$rule_pair" >/dev/null 2>&1
+__lb_query_rich_rule "$effective_zone" "$rule_pair"
+set -l pre_pair $status
+if test $pre_pair -eq 2
+    echo "[M2-RX-HARNESS] harness_classification=firewall_query_failed (pre-existing check failed for pair_port=$pair_port)." >&2
+    exit 1
+else if test $pre_pair -eq 0
     echo "[M2-RX-HARNESS] Pre-existing pair_port rule detected (ownership preserved, will NOT be removed on exit)."
 else
     echo "[M2-RX-HARNESS] Installing temporary runtime rule for pair_port=$pair_port/$fw_proto (timeout="$fw_timeout"s)..."
@@ -260,7 +384,13 @@ else
     set __lb_owns_pair 1
 end
 
-if sudo firewall-cmd --zone="$effective_zone" --query-rich-rule="$rule_op" >/dev/null 2>&1
+__lb_query_rich_rule "$effective_zone" "$rule_op"
+set -l pre_op $status
+if test $pre_op -eq 2
+    echo "[M2-RX-HARNESS] harness_classification=firewall_query_failed (pre-existing check failed for op_port=$op_port)." >&2
+    __lb_cleanup_fw
+    exit 1
+else if test $pre_op -eq 0
     echo "[M2-RX-HARNESS] Pre-existing op_port rule detected (ownership preserved, will NOT be removed on exit)."
 else
     echo "[M2-RX-HARNESS] Installing temporary runtime rule for op_port=$op_port/$fw_proto (timeout="$fw_timeout"s)..."
@@ -273,14 +403,25 @@ else
     set __lb_owns_op 1
 end
 
-# Effective firewall verification via both --query-rich-rule and --list-rich-rules
-set -l active_rules (sudo firewall-cmd --zone="$effective_zone" --list-rich-rules 2>/dev/null)
-sudo firewall-cmd --zone="$effective_zone" --query-rich-rule="$rule_pair" >/dev/null 2>&1
+# Effective firewall verification via both tri-state --query-rich-rule and --list-rich-rules
+set -l list_err_f "$out_dir/.fw_list.err"
+set -l active_rules (sudo firewall-cmd --zone="$effective_zone" --list-rich-rules 2>"$list_err_f")
+set -l list_rc $status
+set -l list_err (cat "$list_err_f" 2>/dev/null | string trim)
+rm -f "$list_err_f"
+
+__lb_query_rich_rule "$effective_zone" "$rule_pair"
 set -l q_pair $status
-sudo firewall-cmd --zone="$effective_zone" --query-rich-rule="$rule_op" >/dev/null 2>&1
+__lb_query_rich_rule "$effective_zone" "$rule_op"
 set -l q_op $status
+
+if test $list_rc -ne 0 -o -n "$list_err" -o $q_pair -eq 2 -o $q_op -eq 2
+    echo "[M2-RX-HARNESS] harness_classification=firewall_query_failed (effective Firewalld verification query failed)." >&2
+    __lb_cleanup_fw
+    exit 1
+end
 if test $q_pair -ne 0 -o $q_op -ne 0; or not string match -q "*port=\"$pair_port\"*" -- "$active_rules"; or not string match -q "*port=\"$op_port\"*" -- "$active_rules"
-    echo "[M2-RX-HARNESS] harness_classification=firewall_rule_absent_confirmed (effective Firewalld verification failed)." >&2
+    echo "[M2-RX-HARNESS] harness_classification=firewall_rule_absent_confirmed (effective Firewalld rules confirmed absent)." >&2
     __lb_cleanup_fw
     exit 1
 end

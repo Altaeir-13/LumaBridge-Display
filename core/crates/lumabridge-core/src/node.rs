@@ -29,7 +29,7 @@ use lumabridge_security::error::SecurityError;
 use lumabridge_security::identity::{DeviceId, IdentityKeyPair, PeerRole, PublicIdentity};
 use lumabridge_security::pairing::{
     HumanApprovalDecision, PairingAcceptor, PairingApprovalPrompt, PairingInitiator,
-    PinPairingWindow, QrPairingTicket, QrTokenStore,
+    PinPairingWindow, QrPairingTicket, QrTokenStore, PIN_TTL_SECS,
 };
 use lumabridge_security::rate_limit::AuthRateLimiter;
 use lumabridge_security::secret::{CheckedOsCryptoRng, PinSecret, ResumeTokenSecret};
@@ -393,6 +393,7 @@ impl LumaBridgeNode {
         )?;
 
         let mut completion_unix = now_unix;
+        let mut pin_deadline_guard: Option<(std::time::Instant, u64, u64)> = None;
         match (peer_hello.auth_mode, first_auth) {
             (AuthMode::PinSpake2, ControlMessage::PairSpakeMsg(p_a)) => {
                 let Some(win) = pin_window else {
@@ -403,6 +404,11 @@ impl LumaBridgeNode {
                 let mut rng = CheckedOsCryptoRng::preflight()?;
                 let attempt_start = std::time::Instant::now();
                 let pin_reserve_mono_secs = now_mono_ms / 1_000;
+                let pin_expires_at_secs = win
+                    .expires_at_secs()
+                    .unwrap_or_else(|| pin_reserve_mono_secs.saturating_add(PIN_TTL_SECS));
+                pin_deadline_guard =
+                    Some((attempt_start, pin_reserve_mono_secs, pin_expires_at_secs));
                 let p_b =
                     acceptor.handle_spake2_exchange(win, &p_a, pin_reserve_mono_secs, &mut rng)?;
                 conn.send_pairing_message(&ControlMessage::PairSpakeMsg(p_b))
@@ -453,7 +459,28 @@ impl LumaBridgeNode {
         }
 
         let prompt = acceptor.approval_prompt()?;
+        // NOTE: `consent_cb` is synchronous and may block on human TTY input (`fgets(stdin)`).
+        // Blocking C/TTY reads cannot be preempted mid-call without an async UI architecture;
+        // enforce the monotonic PIN window immediately upon callback return BEFORE emitting
+        // `PairConfirm` or committing to `TrustStore`.
         let decision = consent_cb(&prompt);
+        if let Some((attempt_start, pin_reserve_mono_secs, pin_expires_at_secs)) =
+            pin_deadline_guard
+        {
+            let post_consent_elapsed = attempt_start.elapsed().as_secs();
+            completion_unix = now_unix.saturating_add(post_consent_elapsed);
+            if pin_reserve_mono_secs.saturating_add(post_consent_elapsed) > pin_expires_at_secs {
+                let _ = conn
+                    .send_pairing_message(&ControlMessage::PairCancel(PairCancel {
+                        pairing_attempt_id: Some(attempt_id),
+                        reason_code: PairCancelReason::Timeout,
+                        detail_ascii: None,
+                    }))
+                    .await;
+                conn.flush().await;
+                return Err(NodeError::Security(SecurityError::PairingWindowClosed));
+            }
+        }
         let confirm = acceptor.apply_human_approval(&self.identity, decision)?;
         let accepted = confirm.accepted;
         conn.send_pairing_message(&ControlMessage::PairConfirm(confirm))
@@ -488,6 +515,7 @@ impl LumaBridgeNode {
 
     /// Execute Phase 1 SPAKE2 PIN pairing as initiator (`ALPN "lumabridge-pair/1"`),
     /// evaluating `now_unix` after the asynchronous connect/handshake and on commit.
+    #[allow(clippy::too_many_lines)]
     pub async fn pair_with_pin_with_clock<C, F>(
         &self,
         kind: TransportKind,
@@ -501,6 +529,7 @@ impl LumaBridgeNode {
         C: FnMut() -> u64,
         F: FnOnce(&PairingApprovalPrompt) -> HumanApprovalDecision,
     {
+        let pairing_start = std::time::Instant::now();
         let link = connect_client_link_with_clock(
             kind,
             remote,
@@ -577,13 +606,30 @@ impl LumaBridgeNode {
         };
         init.verify_spake2_peer_confirmation(&c_b)?;
 
-        let ControlMessage::PairConfirm(confirm) = conn.recv_pairing_message().await? else {
-            conn.close();
-            return Err(NodeError::Protocol("expected PairConfirm"));
+        let confirm = match conn.recv_pairing_message().await? {
+            ControlMessage::PairConfirm(confirm) => confirm,
+            ControlMessage::PairCancel(cancel) => {
+                conn.close();
+                return Err(NodeError::Security(match cancel.reason_code {
+                    PairCancelReason::Timeout => SecurityError::PairingWindowClosed,
+                    PairCancelReason::UserCancelled => SecurityError::ApprovalRequired,
+                    _ => SecurityError::Spake2Failed,
+                }));
+            }
+            _ => {
+                conn.close();
+                return Err(NodeError::Protocol("expected PairConfirm"));
+            }
         };
         let _offered = init.verify_pair_confirm(&confirm)?;
         let prompt = init.approval_prompt()?;
+        // NOTE: Synchronous TTY `consent_cb` cannot be interrupted mid-read; enforce PIN_TTL_SECS
+        // immediately after callback return before committing to `TrustStore`.
         let decision = consent_cb(&prompt);
+        if pairing_start.elapsed().as_secs() > PIN_TTL_SECS {
+            conn.close();
+            return Err(NodeError::Security(SecurityError::PairingWindowClosed));
+        }
         let commit = init.apply_local_approval(decision)?;
         let rec = self
             .trust_store

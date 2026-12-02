@@ -18,7 +18,7 @@ use lumabridge_security::identity::{DeviceId, PeerRole};
 use lumabridge_security::pairing::{HumanApprovalDecision, PinPairingWindow};
 use lumabridge_security::secret::{CheckedOsCryptoRng, PinSecret};
 use lumabridge_security::tls::{LUMABRIDGE_ALPN_V1, LUMABRIDGE_PAIR_ALPN_V1};
-use lumabridge_security::trust_store::RevocationReason;
+use lumabridge_security::trust_store::{RevocationReason, TrustStore as _};
 use lumabridge_transport::config::{TransportConfig, TransportKind};
 use lumabridge_transport::error::TransportError;
 use std::net::SocketAddr;
@@ -616,4 +616,89 @@ async fn bilateral_consent_rejection_and_revocation_classify_cleanly_without_sec
     );
     assert_eq!(revoke_diag.category, ConnectionFailureCategory::SpkiPinning);
     assert_eq!(revoke_diag.code, "revoked_device");
+}
+
+#[tokio::test]
+async fn synchronous_consent_approval_past_pin_window_is_rejected_without_trust_commit() {
+    let t_now = now_unix();
+    let rx = Arc::new(make_node_at(
+        PeerRole::Controller,
+        "RxConsentTimeout",
+        TransportKind::TcpTls,
+        t_now,
+    ));
+    let mut rng = CheckedOsCryptoRng::preflight().expect("rng");
+    let pin_win = PinPairingWindow::new();
+    // Opened at 0s -> expires_at_secs = 90s (PIN_TTL_SECS).
+    let pin = pin_win.open_with_new_pin(&mut rng, 0).expect("pin");
+    let pair_srv = rx
+        .bind_server(
+            TransportKind::TcpTls,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            true,
+        )
+        .await
+        .expect("bind");
+    let pair_addr = pair_srv.local_addr().expect("addr");
+
+    let rx_bg = Arc::clone(&rx);
+    let srv_task = tokio::spawn(async move {
+        let link = pair_srv
+            .accept_link_with_clock(LUMABRIDGE_PAIR_ALPN_V1, now_unix)
+            .await
+            .expect("accept");
+        // Attempt starts at 89s (1s before expiry), but synchronous human consent blocks 2.1s.
+        let res = rx_bg
+            .accept_pairing_over_link(link, Some(&pin_win), None, now_unix(), 89_000, |p| {
+                std::thread::sleep(std::time::Duration::from_millis(2_100));
+                HumanApprovalDecision::Approve {
+                    pairing_attempt_id: p.pairing_attempt_id,
+                    peer_device_id: p.peer_device_id,
+                    granted_base_perms: Permissions::EXTEND_DISPLAY,
+                }
+            })
+            .await;
+        pair_srv.close();
+        res
+    });
+
+    let host = make_node_at(
+        PeerRole::Host,
+        "HostConsentTimeout",
+        TransportKind::TcpTls,
+        t_now,
+    );
+    let host_err = host
+        .pair_with_pin_with_clock(
+            TransportKind::TcpTls,
+            pair_addr,
+            rx.device_id(),
+            &pin,
+            now_unix,
+            |p| HumanApprovalDecision::Approve {
+                pairing_attempt_id: p.pairing_attempt_id,
+                peer_device_id: p.peer_device_id,
+                granted_base_perms: Permissions::EXTEND_DISPLAY,
+            },
+        )
+        .await
+        .expect_err("host must fail when receiver consent completes after 90s PIN window");
+
+    let srv_err = srv_task
+        .await
+        .expect("srv join")
+        .expect_err("receiver must reject approval past PIN_TTL_SECS");
+
+    let srv_diag = classify_connection_error(ConnectionFailurePhase::Pairing, &srv_err);
+    let host_diag = classify_connection_error(ConnectionFailurePhase::Pairing, &host_err);
+    assert_eq!(srv_diag.category, ConnectionFailureCategory::PinExpired);
+    assert_eq!(host_diag.category, ConnectionFailureCategory::PinExpired);
+    assert!(
+        rx.trust_store().get_peer(host.device_id()).is_none(),
+        "receiver must not commit trust after expired consent"
+    );
+    assert!(
+        host.trust_store().get_peer(rx.device_id()).is_none(),
+        "host must not commit trust after PairCancel(Timeout)"
+    );
 }

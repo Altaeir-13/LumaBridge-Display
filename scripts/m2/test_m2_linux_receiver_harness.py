@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pty
@@ -31,10 +32,11 @@ def setup_mock_env(
     preexisting_rules: list[str] | None = None,
     fail_on_add_index: int = 0,
     omit_in_list: bool = False,
+    fail_query_phase: str = "",
     busy_ports: list[str] | None = None,
     iface_zone: str = "public",
     rx_sleep_secs: float = 0.0,
-) -> tuple[dict[str, str], Path]:
+) -> tuple[dict[str, str], Path, str, str]:
     bin_dir = tmpdir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     fw_state = tmpdir / "fw_state.json"
@@ -46,17 +48,27 @@ def setup_mock_env(
                 "add_calls": 0,
                 "timeouts": [],
                 "remove_calls": 0,
+                "query_calls": 0,
                 "fail_on_add_index": fail_on_add_index,
                 "omit_in_list": omit_in_list,
+                "fail_query_phase": fail_query_phase,
                 "iface_zone": iface_zone,
             }
         ),
         encoding="utf-8",
     )
 
+    ffi_so = tmpdir / "liblumabridge_ffi.so"
+    ffi_so.write_bytes(b"mock-lumabridge-ffi-so-bytes")
+    ffi_sha = hashlib.sha256(ffi_so.read_bytes()).hexdigest()
+
     make_executable(
         bin_dir / "sudo",
         "#!/usr/bin/env bash\nexec \"$@\"\n",
+    )
+    make_executable(
+        bin_dir / "ldd",
+        f"#!/usr/bin/env bash\necho \"\\tliblumabridge_ffi.so => {ffi_so} (0x00007f0000000000)\"\n",
     )
     make_executable(
         bin_dir / "ip",
@@ -113,9 +125,30 @@ for a in args:
         sys.exit(0)
     if a.startswith("--query-rich-rule="):
         rule = a.split("=", 1)[1]
+        state["query_calls"] += 1
+        phase = state.get("fail_query_phase", "")
+        if phase == "preexisting" and state["add_calls"] == 0:
+            save()
+            print("FirewallD is not running", file=sys.stderr)
+            sys.exit(252)
+        if phase == "verify" and state["add_calls"] >= 2 and state["remove_calls"] == 0:
+            save()
+            print("FirewallD dbus error", file=sys.stderr)
+            sys.exit(252)
+        if phase == "cleanup" and state["remove_calls"] >= 1:
+            save()
+            print("FirewallD query timeout", file=sys.stderr)
+            sys.exit(252)
+        save()
         if state["omit_in_list"]:
+            print("no")
             sys.exit(1)
-        sys.exit(0 if rule in state["rules"] else 1)
+        if rule in state["rules"]:
+            print("yes")
+            sys.exit(0)
+        else:
+            print("no")
+            sys.exit(1)
     if a.startswith("--add-rich-rule="):
         rule = a.split("=", 1)[1]
         state["add_calls"] += 1
@@ -161,10 +194,11 @@ fi
 exit 0
 """,
     )
+    rx_sha = hashlib.sha256(rx_bin.read_bytes()).hexdigest()
 
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
-    return env, fw_state
+    return env, fw_state, rx_sha, ffi_sha
 
 
 def run_fish_in_pty(cmd: list[str], env: dict[str, str], send_signal: int | None = None) -> tuple[int, str]:
@@ -222,12 +256,12 @@ def main() -> int:
     assert syntax.returncode == 0, f"fish -n failed: {syntax.stderr}"
     print("[PASS] 1. fish -n syntax validation")
 
-    # 2. Happy path (quic-datagram & tcp-tls) + cleanup + correlation ID + zero --permanent
+    # 2. Happy path (quic-datagram & tcp-tls) + cleanup + F16 hash verification + zero --permanent
     for trans, proto in [("quic-datagram", "udp"), ("tcp-tls", "tcp")]:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             out_dir = tmp / "out"
-            env, fw_state = setup_mock_env(tmp)
+            env, fw_state, rx_sha, ffi_sha = setup_mock_env(tmp)
             rc, out = run_fish_in_pty(
                 [
                     "fish",
@@ -240,6 +274,12 @@ def main() -> int:
                     trans,
                     "--correlation-id",
                     "m2-test-happy",
+                    "--expected-receiver-sha256",
+                    rx_sha,
+                    "--expected-ffi-sha256",
+                    ffi_sha,
+                    "--expected-commit-sha",
+                    "7f2089836f16317929ab59e04d3971d473281d90",
                     "--receiver-bin",
                     str(tmp / "mock-receiver"),
                     "--out-dir",
@@ -254,16 +294,43 @@ def main() -> int:
             assert state["remove_calls"] == 2
             assert state["rules"] == [], f"residual rules left: {state['rules']}"
             assert state["timeouts"] == ["300s", "300s"], state["timeouts"]
+            preflight_txt = (out_dir / "rx-preflight.txt").read_text(encoding="utf-8")
+            assert "artifact_hashes_verified=true" in preflight_txt
             diag_txt = (out_dir / "rx-diag.log").read_text(encoding="utf-8")
             assert "corr=m2-test-happy" in diag_txt
             assert f"Proto={proto}" in out
-    print("[PASS] 2. Happy path (quic-datagram & tcp-tls) with timeout & cleanup")
+    print("[PASS] 2. Happy path (quic-datagram & tcp-tls) with F16 hash verification & cleanup")
 
-    # 3. Pre-existing rule preservation
+    # 3. F16 hash mismatch fails closed BEFORE Firewalld mutation
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        env, fw_state, _, ffi_sha = setup_mock_env(tmp)
+        rc, out = run_fish_in_pty(
+            [
+                "fish",
+                str(HARNESS_PATH),
+                "--peer-ip",
+                "192.168.18.31",
+                "--expected-receiver-sha256",
+                "0" * 64,
+                "--expected-ffi-sha256",
+                ffi_sha,
+                "--receiver-bin",
+                str(tmp / "mock-receiver"),
+                "--out-dir",
+                str(tmp / "out"),
+            ],
+            env,
+        )
+        assert rc != 0 and "SHA-256 mismatch" in out
+        assert json.loads(fw_state.read_text(encoding="utf-8"))["add_calls"] == 0
+    print("[PASS] 3. F16 SHA-256 mismatch fails closed before Firewalld mutation")
+
+    # 4. Pre-existing rule preservation
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         pre_rule = 'rule family="ipv4" source address="192.168.18.31/32" port port="42421" protocol="udp" accept'
-        env, fw_state = setup_mock_env(tmp, preexisting_rules=[pre_rule])
+        env, fw_state, _, _ = setup_mock_env(tmp, preexisting_rules=[pre_rule])
         rc, out = run_fish_in_pty(
             [
                 "fish",
@@ -284,12 +351,12 @@ def main() -> int:
         assert state["add_calls"] == 1
         assert state["remove_calls"] == 1
         assert state["rules"] == [pre_rule], f"pre-existing rule was wrongly removed: {state['rules']}"
-    print("[PASS] 3. Pre-existing firewall rule preserved on cleanup (F05)")
+    print("[PASS] 4. Pre-existing firewall rule preserved on cleanup (F05)")
 
-    # 4. Partial add failure rolls back first rule
+    # 5. Partial add failure rolls back first rule
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        env, fw_state = setup_mock_env(tmp, fail_on_add_index=2)
+        env, fw_state, _, _ = setup_mock_env(tmp, fail_on_add_index=2)
         rc, out = run_fish_in_pty(
             [
                 "fish",
@@ -308,12 +375,12 @@ def main() -> int:
         assert rc != 0
         state = json.loads(fw_state.read_text(encoding="utf-8"))
         assert state["rules"] == [], f"partial failure left residual rule: {state['rules']}"
-    print("[PASS] 4. Partial firewall add failure rolls back cleanly (F05)")
+    print("[PASS] 5. Partial firewall add failure rolls back cleanly (F05)")
 
-    # 5. Zone mismatch & confirmed firewall absence
+    # 6. F15: Zone mismatch, confirmed absence, query failure during verify, and unknown cleanup state
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        env, fw_state = setup_mock_env(tmp, iface_zone="public")
+        env, fw_state, _, _ = setup_mock_env(tmp, iface_zone="public")
         rc, out = run_fish_in_pty(
             [
                 "fish",
@@ -334,7 +401,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        env, fw_state = setup_mock_env(tmp, omit_in_list=True)
+        env, fw_state, _, _ = setup_mock_env(tmp, omit_in_list=True)
         rc, out = run_fish_in_pty(
             [
                 "fish",
@@ -350,12 +417,52 @@ def main() -> int:
         )
         assert rc != 0 and "firewall_rule_absent_confirmed" in out
         assert json.loads(fw_state.read_text(encoding="utf-8"))["rules"] == []
-    print("[PASS] 5. Effective zone mismatch & firewall_rule_absent_confirmed (F05, F09)")
 
-    # 6. Signal cleanup (SIGTERM)
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        env, fw_state = setup_mock_env(tmp, rx_sleep_secs=5.0)
+        env, fw_state, _, _ = setup_mock_env(tmp, fail_query_phase="verify")
+        rc, out = run_fish_in_pty(
+            [
+                "fish",
+                str(HARNESS_PATH),
+                "--peer-ip",
+                "192.168.18.31",
+                "--receiver-bin",
+                str(tmp / "mock-receiver"),
+                "--out-dir",
+                str(tmp / "out"),
+            ],
+            env,
+        )
+        assert rc != 0 and "firewall_query_failed" in out
+        assert "firewall_rule_absent_confirmed" not in out
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        env, fw_state, _, _ = setup_mock_env(tmp, fail_query_phase="cleanup")
+        rc, out = run_fish_in_pty(
+            [
+                "fish",
+                str(HARNESS_PATH),
+                "--peer-ip",
+                "192.168.18.31",
+                "--receiver-bin",
+                str(tmp / "mock-receiver"),
+                "--out-dir",
+                str(tmp / "out"),
+            ],
+            env,
+        )
+        assert rc == 0
+        assert "firewall_cleanup_state_unknown" in out
+        assert "--timeout=300s" in out
+        assert "verified removed" not in out
+    print("[PASS] 6. F15 tri-state query differentiation (confirmed absent vs query failed vs unknown cleanup)")
+
+    # 7. Signal cleanup (SIGTERM)
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        env, fw_state, _, _ = setup_mock_env(tmp, rx_sleep_secs=5.0)
         rc, out = run_fish_in_pty(
             [
                 "fish",
@@ -373,13 +480,12 @@ def main() -> int:
         assert rc != 0
         state = json.loads(fw_state.read_text(encoding="utf-8"))
         assert state["rules"] == [], f"SIGTERM left residual rules: {state['rules']}"
-    print("[PASS] 6. Signal cleanup (SIGTERM) removes owned rules (F05)")
+    print("[PASS] 7. Signal cleanup (SIGTERM) removes owned rules (F05)")
 
-    # 7. Boundary, busy port, non-TTY, and --dry-run checks
+    # 8. Boundary, busy port, non-TTY, and --dry-run checks
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        env, fw_state = setup_mock_env(tmp, busy_ports=["UNCONN 0 0 192.168.18.13:42422 0.0.0.0:*"])
-        # Non-TTY stdin must fail
+        env, fw_state, _, _ = setup_mock_env(tmp, busy_ports=["UNCONN 0 0 192.168.18.13:42422 0.0.0.0:*"])
         non_tty = subprocess.run(
             ["fish", str(HARNESS_PATH), "--peer-ip", "192.168.18.31", "--receiver-bin", str(tmp / "mock-receiver")],
             stdin=subprocess.DEVNULL,
@@ -389,31 +495,28 @@ def main() -> int:
         )
         assert non_tty.returncode != 0 and "TTY stdin" in non_tty.stderr
 
-        # Port 65535 rejected
         rc_port, _ = run_fish_in_pty(
             ["fish", str(HARNESS_PATH), "--peer-ip", "192.168.18.31", "--pair-port", "65535", "--dry-run"],
             env,
         )
         assert rc_port != 0
 
-        # Busy op_port 42422 rejected
         rc_busy, out_busy = run_fish_in_pty(
             ["fish", str(HARNESS_PATH), "--peer-ip", "192.168.18.31", "--pair-port", "42421", "--dry-run", "--out-dir", str(tmp / "out1")],
             env,
         )
         assert rc_busy != 0 and "already in use" in out_busy
 
-        # Clean --dry-run succeeds with 0 firewall mutations
-        env2, fw_state2 = setup_mock_env(tmp)
+        env2, fw_state2, _, _ = setup_mock_env(tmp)
         rc_dry, _ = run_fish_in_pty(
             ["fish", str(HARNESS_PATH), "--peer-ip", "192.168.18.31", "--pair-port", "42421", "--dry-run", "--out-dir", str(tmp / "out2")],
             env2,
         )
         assert rc_dry == 0
         assert json.loads(fw_state2.read_text(encoding="utf-8"))["add_calls"] == 0
-    print("[PASS] 7. Boundary, busy port, non-TTY, and --dry-run checks (F04, F05, F07)")
+    print("[PASS] 8. Boundary, busy port, non-TTY, and --dry-run checks (F04, F05, F07)")
 
-    print("[PASS] test_m2_linux_receiver_harness (7/7)")
+    print("[PASS] test_m2_linux_receiver_harness (8/8)")
     return 0
 
 

@@ -48,7 +48,7 @@ foreach ($forbidden in @(
 }
 Write-Host '[PASS] 1. AST parse & zero network-probe / zero PIN-leakage audit'
 
-# Dot-source helper functions (dummy params satisfy Mandatory binding; body is guarded by InvocationName -ne '.')
+# Dot-source helper functions (dummy params satisfy binding; body is guarded by InvocationName -ne '.')
 . $harnessPath -RemoteIp '127.0.0.1' -PeerDeviceId ('a' * 64)
 
 # 2. PeerDeviceId strict validation (F03)
@@ -80,14 +80,67 @@ Assert-Throws { Resolve-M2CorrelationId -Value '12345678' } 'Numeric PIN-like co
 Assert-Throws { Resolve-M2CorrelationId -Value 'bad;id' } 'Unsafe delimiter in correlation ID rejected'
 Write-Host '[PASS] 4. Cross-host correlation ID validation (F10)'
 
-# 5. Argument builder preserves pinning & omits PIN flags (F03, F04)
-$builtArgs = Build-M2HostArguments -RemoteIp '192.168.18.13' -PairPort 42421 -OpPort 42422 -Transport 'quic-datagram' -PeerDeviceIdHex $validHex
+# 5. Complete F13 Argument builder preserves GPU+NVENC campaign flags, pinning, & omits PIN flags (F03, F04, F13)
+$summaryPath15 = 'C:\Temp\attempt-15s\host-summary.json'
+$builtArgs = Build-M2HostArguments `
+    -RemoteIp '192.168.18.13' `
+    -PairPort 42421 `
+    -OpPort 42422 `
+    -Transport 'quic-datagram' `
+    -PeerDeviceIdHex $validHex `
+    -JsonSummaryPath $summaryPath15
 $joinedArgs = $builtArgs -join ' '
-Assert-True ($joinedArgs -match '--lan-peer-id [0-9a-f]{64}') 'Builder always emits --lan-peer-id'
+foreach ($requiredToken in @(
+    '--pipe \\.\pipe\LumaBridgeFrameIpc_v1',
+    '--transport gpu',
+    '--require-gpu-shared',
+    '--nvenc',
+    '--require-nvenc',
+    '--nvenc-bitrate-bps 15000000',
+    '--duration-ms 15000',
+    '--duration-counts-connected',
+    "--json-summary $summaryPath15",
+    '--lan-remote 192.168.18.13',
+    '--lan-pair-port 42421',
+    '--lan-op-port 42422',
+    '--lan-transport quic-datagram',
+    "--lan-peer-id $($validHex.ToLowerInvariant())"
+)) {
+    Assert-True ($joinedArgs.Contains($requiredToken)) ("Missing required F13 argument: $requiredToken (got: $joinedArgs)")
+}
 Assert-True ($joinedArgs -notmatch '--lan-pin') 'Builder never emits --lan-pin'
-Write-Host '[PASS] 5. Argument builder pinning & secret hygiene (F03, F04)'
 
-# 6. Diagnostic summary distinguishes timeout hypothesis vs confirmed refusal/categories (F09)
+$built60 = (Build-M2HostArguments -RemoteIp '192.168.18.13' -PairPort 42421 -OpPort 42422 -Transport 'tcp-tls' -PeerDeviceIdHex $validHex -JsonSummaryPath 'C:\Temp\attempt-60s\host-summary.json' -DurationMs 60000) -join ' '
+Assert-True ($built60.Contains('--duration-ms 60000')) 'Custom -DurationMs 60000 forwarded'
+Write-Host '[PASS] 5. Complete F13 campaign arguments & secret hygiene (F03, F04, F13)'
+
+# 6. Artifact hash traceability & manifest validation (F16)
+$exeHash = ('a1' * 32).ToUpperInvariant()
+$dllHash = ('b2' * 32).ToUpperInvariant()
+$commitSha = 'c3' * 20
+$tempManifestDir = Join-Path ([System.IO.Path]::GetTempPath()) ("lb_win_manifest_test_" + [guid]::NewGuid().ToString('N'))
+New-Item -Path $tempManifestDir -ItemType Directory -Force | Out-Null
+try {
+    $manifestPath = Join-Path $tempManifestDir 'artifact-manifest.json'
+    ([ordered]@{
+        commit_sha      = $commitSha
+        host_exe_sha256 = $exeHash
+        ffi_dll_sha256  = $dllHash
+    } | ConvertTo-Json) | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+
+    $okRes = Assert-M2ArtifactHashes -ActualHostExeSha256 $exeHash -ActualFfiDllSha256 $dllHash -ArtifactManifestPath $manifestPath
+    Assert-True ($okRes.ArtifactHashesVerified -and $okRes.ExpectedCommitSha -eq $commitSha) 'Manifest hash verification succeeds'
+
+    Assert-Throws { Assert-M2ArtifactHashes -ActualHostExeSha256 ('ff' * 32) -ActualFfiDllSha256 $dllHash -ArtifactManifestPath $manifestPath } 'Host EXE hash mismatch rejected'
+    Assert-Throws { Assert-M2ArtifactHashes -ActualHostExeSha256 $exeHash -ActualFfiDllSha256 ('ee' * 32) -ArtifactManifestPath $manifestPath } 'FFI DLL hash mismatch rejected'
+    Assert-Throws { Assert-M2ArtifactHashes -ActualHostExeSha256 $exeHash -ActualFfiDllSha256 $dllHash -ExpectedHostExeSha256 'badhash' } 'Malformed expected hash rejected'
+}
+finally {
+    Remove-Item -LiteralPath $tempManifestDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Host '[PASS] 6. Artifact SHA-256 & manifest traceability validation (F16)'
+
+# 7. Diagnostic summary distinguishes timeout hypothesis vs confirmed refusal/categories (F09)
 $timeoutDiag = Get-M2DiagnosticSummary -Lines @(
     '[LB-FFI][STATE] role=host corr=m2-test-1 attempt=1 utc=1796170000 elapsed_ms=0 transport=quic-datagram listeners=remote phase=pairing event=connect_start',
     '[LB-FFI][DIAG] role=host corr=m2-test-1 attempt=1 utc=1796170005 elapsed_ms=5000 transport=quic-datagram listeners=remote phase=pairing category=network_timeout code=quic_handshake_timeout detail="QUIC handshake timed out"'
@@ -99,9 +152,9 @@ $rstDiag = Get-M2DiagnosticSummary -Lines @(
     '[LB-FFI][DIAG] role=host corr=m2-test-2 attempt=1 utc=1796170001 elapsed_ms=5 transport=tcp-tls listeners=remote phase=operational_session category=network_unreachable_or_refused code=connection_refused_rst detail="connection refused"'
 )
 Assert-True ($rstDiag.Classification -eq 'network_unreachable_or_refused') 'Refused RST classified accurately'
-Write-Host '[PASS] 6. Diagnostic summary differentiates unconfirmed timeout from RST/refusal (F09)'
+Write-Host '[PASS] 7. Diagnostic summary differentiates unconfirmed timeout from RST/refusal (F09)'
 
-# 7. Subprocess fail-closed checks (missing PeerDeviceId, redirected stdin, env PIN)
+# 8. Subprocess fail-closed checks (redirected stdin with/without PeerDeviceId, env PIN)
 $psExe = (Get-Process -Id $PID).Path
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("lb_win_harness_test_" + [guid]::NewGuid().ToString('N'))
 New-Item -Path $tempDir -ItemType Directory -Force | Out-Null
@@ -113,14 +166,14 @@ try {
     [System.IO.File]::WriteAllText($dummyDll, 'dummy')
     [System.IO.File]::WriteAllText($emptyIn, '')
 
-    # 7A. Missing -PeerDeviceId in Run mode must fail non-zero
+    # 8A. Redirected stdin when -PeerDeviceId omitted must fail closed before interactive prompt
     $p1 = Start-Process -FilePath $psExe -ArgumentList @(
         '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
         '-File', $harnessPath, '-RemoteIp', '192.168.18.13', '-HostExe', $dummyExe
     ) -NoNewWindow -Wait -PassThru -RedirectStandardInput $emptyIn -RedirectStandardOutput (Join-Path $tempDir 'p1.out') -RedirectStandardError (Join-Path $tempDir 'p1.err')
-    Assert-True ($p1.ExitCode -ne 0) 'Missing -PeerDeviceId must fail non-zero'
+    Assert-True ($p1.ExitCode -ne 0) 'Redirected stdin without PeerDeviceId must fail non-zero'
 
-    # 7B. Redirected stdin with valid -PeerDeviceId must fail closed before touching driver/host (F04)
+    # 8B. Redirected stdin with valid -PeerDeviceId must fail closed before touching driver/host (F04)
     $p2 = Start-Process -FilePath $psExe -ArgumentList @(
         '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
         '-File', $harnessPath, '-RemoteIp', '192.168.18.13', '-PeerDeviceId', $validHex, '-HostExe', $dummyExe
@@ -128,13 +181,13 @@ try {
     $p2Err = [System.IO.File]::ReadAllText((Join-Path $tempDir 'p2.err'))
     Assert-True ($p2.ExitCode -ne 0 -and $p2Err -match 'redirected stdin') "Redirected stdin must be rejected (stderr=$p2Err)"
 
-    # 7C. Direct Assert-M2InteractivePinBoundary rejects env PIN
+    # 8C. Direct Assert-M2InteractivePinBoundary rejects env PIN
     Assert-Throws { Assert-M2InteractivePinBoundary -IsInputRedirected $false -EnvLumabridgePin '12345678' -EnvLbPin '' } 'LUMABRIDGE_PIN env rejected'
-    Write-Host '[PASS] 7. Subprocess fail-closed & interactive PIN boundary checks (F03, F04)'
+    Write-Host '[PASS] 8. Subprocess fail-closed & interactive PIN boundary checks (F03, F04)'
 }
 finally {
     Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host '[PASS] Test-M2WindowsHostHarness (7/7)'
+Write-Host '[PASS] Test-M2WindowsHostHarness (8/8)'
 exit 0

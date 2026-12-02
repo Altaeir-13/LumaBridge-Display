@@ -1112,6 +1112,16 @@ pub unsafe extern "C" fn lb_node_host_connect(
                         },
                     )
                     .await?;
+                if connect_start.elapsed() >= timeout_dur {
+                    let _ = wrapper.node.revoke_peer(
+                        rec.device_id,
+                        RevocationReason::UserRemovedDevice,
+                        now_unix_secs(),
+                    );
+                    return Err(NodeError::Transport(TransportError::Timeout(
+                        "host connect timed out",
+                    )));
+                }
                 emit_sanitized_diag_line(&format_state_event(
                     "host",
                     DiagnosticContext {
@@ -1795,7 +1805,11 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                         }
                     };
                     let now_ms = u64::try_from(pin_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    // Synchronous C/TTY consent callbacks cannot be preempted mid-read while blocked
+                    // on human input; `biased;` ensures expired deadlines win immediately when polled,
+                    // and `accept_pairing_over_link` re-checks PIN_TTL_SECS before TrustStore commit.
                     let pair_res = tokio::select! {
+                        biased;
                         _ = stop_rx.changed() => return Ok(None),
                         () = tokio::time::sleep_until(pin_deadline) => {
                             let _ = pin_win.close();
@@ -1976,6 +1990,7 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                         },
                     };
                     let op_res = tokio::select! {
+                        biased;
                         _ = stop_rx.changed() => return Ok(None),
                         () = tokio::time::sleep_until(op_deadline) => {
                             return Err((

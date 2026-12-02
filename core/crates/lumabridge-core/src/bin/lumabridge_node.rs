@@ -490,7 +490,10 @@ async fn run_receiver(mut args: CliArgs) -> Result<SessionTelemetrySummary, Node
             }
         };
         let now_ms = u64::try_from(pair_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // Synchronous TTY consent callbacks cannot be preempted mid-read; `biased;` prioritizes
+        // `pin_deadline`, and `accept_pairing_over_link` re-validates PIN_TTL_SECS post-consent.
         let pair_res = tokio::select! {
+            biased;
             () = tokio::time::sleep_until(pin_deadline) => {
                 let _ = pin_window.close();
                 pair_srv.close();
@@ -617,6 +620,7 @@ async fn run_receiver(mut args: CliArgs) -> Result<SessionTelemetrySummary, Node
             }
         };
         let op_res = tokio::select! {
+            biased;
             () = tokio::time::sleep_until(op_deadline) => {
                 op_srv.close();
                 return Err(NodeError::Transport(TransportError::Timeout(
