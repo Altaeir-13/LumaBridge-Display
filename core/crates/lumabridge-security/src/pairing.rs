@@ -211,6 +211,13 @@ impl PinPairingWindow {
         Ok(())
     }
 
+    /// Return the active PIN's monotonic expiration deadline (seconds), if open.
+    #[must_use]
+    pub fn expires_at_secs(&self) -> Option<u64> {
+        let guard = self.inner.lock().ok()?;
+        guard.active.as_ref().map(|st| st.expires_at_secs)
+    }
+
     /// Remaining attempts before PIN destruction (`0` if closed, expired, before opening, or exhausted).
     ///
     /// Clears and zeroizes expired PIN material if observed past `expires_at_secs`.

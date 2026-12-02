@@ -451,6 +451,7 @@ try {
         Get-ChildItem -LiteralPath (Join-Path $resolvedRepoRoot 'windows\driver\scripts') -File -Recurse
         Get-ChildItem -LiteralPath (Join-Path $resolvedRepoRoot 'windows\driver\tests') -File -Recurse
         Get-ChildItem -LiteralPath (Join-Path $resolvedRepoRoot 'scripts\ci') -File -Recurse
+        Get-ChildItem -LiteralPath (Join-Path $resolvedRepoRoot 'scripts\m2') -File -Recurse
     ) | Where-Object { $_.Extension -in @('.ps1', '.psm1') } | Sort-Object -Property FullName -Unique
 
     if ($psFiles.Count -lt 13) {
@@ -795,6 +796,37 @@ try {
             }
             finally {
                 Remove-Item -LiteralPath $ephemeralPsPath -Force -ErrorAction SilentlyContinue
+            }
+
+            # -------------------------------------------------------------------
+            # Phase 4B: M2 Windows Host Harness Unit & Fail-Closed Tests
+            # -------------------------------------------------------------------
+            $m2HarnessTestPath = Join-Path -Path $resolvedRepoRoot -ChildPath 'scripts\m2\Test-M2WindowsHostHarness.ps1'
+            if (-not (Test-Path -LiteralPath $m2HarnessTestPath -PathType Leaf)) {
+                $overallPassed = $false
+                $failures.Add('Missing scripts/m2/Test-M2WindowsHostHarness.ps1.')
+                Write-Host '[FAIL] Missing scripts/m2/Test-M2WindowsHostHarness.ps1' -ForegroundColor Red
+            }
+            else {
+                $psExe = Join-Path -Path $env:SystemRoot -ChildPath 'System32\WindowsPowerShell\v1.0\powershell.exe'
+                if (-not (Test-Path -LiteralPath $psExe -PathType Leaf)) {
+                    $psExe = 'powershell.exe'
+                }
+                $m2RunRes = Invoke-NativeTool -Executable $psExe -Arguments @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $m2HarnessTestPath) -WorkingDirectory $resolvedRepoRoot
+                $m2LogPath = Join-Path -Path $LogDir -ChildPath 'run-Test-M2WindowsHostHarness.log'
+                $scrubbedM2Out = @($m2RunRes.Output | ForEach-Object { Scrub-SensitivePaths $_ })
+                [System.IO.File]::WriteAllLines($m2LogPath, $scrubbedM2Out, [System.Text.Encoding]::UTF8)
+                $joinedM2Out = $scrubbedM2Out -join "`n"
+                $m2Ok = ($m2RunRes.ExitCode -eq 0) -and ($joinedM2Out -match '\[PASS\]\s+Test-M2WindowsHostHarness')
+                if (-not $m2Ok) {
+                    $overallPassed = $false
+                    $failures.Add(("M2 Windows host harness tests failed (exit={0})." -f $m2RunRes.ExitCode))
+                    Write-Host ("[FAIL] Test-M2WindowsHostHarness failed (exit={0})" -f $m2RunRes.ExitCode) -ForegroundColor Red
+                    foreach ($line in $scrubbedM2Out) { Write-Host ("  {0}" -f $line) }
+                }
+                else {
+                    Write-Host '[PASS] Test-M2WindowsHostHarness (8/8)' -ForegroundColor Green
+                }
             }
         }
     }

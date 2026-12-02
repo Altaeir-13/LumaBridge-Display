@@ -8,7 +8,10 @@ use crate::{
     alloc_rust_owned_buffer, read_and_validate_abi_input, validate_abi_output, LbAbiHeader,
     LbOwnedBuffer, LbStatus,
 };
-use lumabridge_core::diagnostics::{classify_connection_error, ConnectionFailurePhase};
+use lumabridge_core::diagnostics::{
+    classify_connection_error, emit_sanitized_diag_line, format_state_event,
+    ConnectionFailurePhase, DiagnosticContext,
+};
 use lumabridge_core::node::{
     LumaBridgeNode, NodeConfig, NodeError, NodeMediaEvent, NodeSignalEvent,
 };
@@ -24,7 +27,7 @@ use lumabridge_protocol::version::CodecId;
 use lumabridge_security::authorization::AuthorizationPolicyContext;
 use lumabridge_security::identity::{DeviceId, PeerRole};
 use lumabridge_security::pairing::{
-    HumanApprovalDecision, PairingApprovalPrompt, PinPairingWindow,
+    HumanApprovalDecision, PairingApprovalPrompt, PinPairingWindow, PIN_TTL_SECS,
 };
 use lumabridge_security::secret::{CheckedOsCryptoRng, PinSecret};
 use lumabridge_security::tls::{LUMABRIDGE_ALPN_V1, LUMABRIDGE_PAIR_ALPN_V1};
@@ -111,6 +114,45 @@ fn map_role(raw: u32) -> Result<PeerRole, LbStatus> {
         _ => Err(LbStatus::InvalidArgument),
     }
 }
+
+fn transport_kind_label(kind: TransportKind) -> &'static str {
+    match kind {
+        TransportKind::QuicDatagram => "quic-datagram",
+        TransportKind::QuicStream => "quic-stream",
+        TransportKind::TcpTls => "tcp-tls",
+    }
+}
+
+fn resolve_pair_and_op_bind_addrs(bind_addr: SocketAddr) -> Option<(SocketAddr, SocketAddr)> {
+    let port = bind_addr.port();
+    if port == 0 {
+        Some((bind_addr, bind_addr))
+    } else {
+        port.checked_add(1)
+            .map(|op_port| (bind_addr, SocketAddr::new(bind_addr.ip(), op_port)))
+    }
+}
+
+fn elapsed_ms_u64(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+const MAX_PAIR_ACCEPT_ERRORS: u32 = 16;
+const MAX_OP_ACCEPT_ERRORS: u32 = 16;
+const OPERATIONAL_ACCEPT_DEADLINE_SECS: u64 = 30;
+
+fn capped_accept_backoff(err_count: u32) -> Duration {
+    match err_count {
+        0..=2 => Duration::from_millis(0),
+        3 => Duration::from_millis(50),
+        4 => Duration::from_millis(100),
+        5 => Duration::from_millis(200),
+        _ => Duration::from_millis(250),
+    }
+}
+
+static HOST_CONNECT_ATTEMPT_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 
 fn map_transport(raw: u32) -> Result<TransportKind, LbStatus> {
     match raw {
@@ -1038,6 +1080,22 @@ pub unsafe extern "C" fn lb_node_host_connect(
         let timeout_dur = Duration::from_millis(u64::from(cfg.timeout_ms.max(5_000)));
         let init_bitrate = cfg.initial_bitrate_bps.clamp(1_000_000, 100_000_000);
 
+        let attempt = HOST_CONNECT_ATTEMPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let connect_start = Instant::now();
+        let transport_str = transport_kind_label(kind);
+        emit_sanitized_diag_line(&format_state_event(
+            "host",
+            DiagnosticContext {
+                attempt,
+                utc_unix: now_unix_secs(),
+                elapsed_ms: 0,
+                transport: transport_str,
+                listeners: "remote",
+            },
+            ConnectionFailurePhase::Pairing,
+            "connect_start",
+        ));
+
         let connect_res = wrapper.runtime.block_on(async {
             let mut active_phase = ConnectionFailurePhase::Pairing;
             let fut = async {
@@ -1054,6 +1112,28 @@ pub unsafe extern "C" fn lb_node_host_connect(
                         },
                     )
                     .await?;
+                if connect_start.elapsed() >= timeout_dur {
+                    let _ = wrapper.node.revoke_peer(
+                        rec.device_id,
+                        RevocationReason::UserRemovedDevice,
+                        now_unix_secs(),
+                    );
+                    return Err(NodeError::Transport(TransportError::Timeout(
+                        "host connect timed out",
+                    )));
+                }
+                emit_sanitized_diag_line(&format_state_event(
+                    "host",
+                    DiagnosticContext {
+                        attempt,
+                        utc_unix: now_unix_secs(),
+                        elapsed_ms: elapsed_ms_u64(connect_start),
+                        transport: transport_str,
+                        listeners: "remote",
+                    },
+                    ConnectionFailurePhase::Pairing,
+                    "pairing_succeeded",
+                ));
                 active_phase = ConnectionFailurePhase::OperationalSession;
                 let mut session = wrapper
                     .node
@@ -1091,10 +1171,33 @@ pub unsafe extern "C" fn lb_node_host_connect(
         });
 
         let mut session = match connect_res {
-            Ok(session) => session,
+            Ok(session) => {
+                emit_sanitized_diag_line(&format_state_event(
+                    "host",
+                    DiagnosticContext {
+                        attempt,
+                        utc_unix: now_unix_secs(),
+                        elapsed_ms: elapsed_ms_u64(connect_start),
+                        transport: transport_str,
+                        listeners: "remote",
+                    },
+                    ConnectionFailurePhase::OperationalSession,
+                    "session_established",
+                ));
+                session
+            }
             Err((phase, err)) => {
                 let diag = classify_connection_error(phase, &err);
-                eprintln!("{}", diag.format_log_line("host"));
+                emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                    "host",
+                    DiagnosticContext {
+                        attempt,
+                        utc_unix: now_unix_secs(),
+                        elapsed_ms: elapsed_ms_u64(connect_start),
+                        transport: transport_str,
+                        listeners: "remote",
+                    },
+                ));
                 return LbStatus::Faulted;
             }
         };
@@ -1488,20 +1591,68 @@ pub unsafe extern "C" fn lb_node_receiver_start(
             return LbStatus::InvalidArgument;
         }
 
+        let Some((pair_bind, op_bind)) = resolve_pair_and_op_bind_addrs(bind_addr) else {
+            return LbStatus::InvalidArgument;
+        };
+
         let pin_clock = Instant::now();
+        let transport_str = transport_kind_label(kind);
         let init_res = wrapper.runtime.block_on(async {
             let mut rng = CheckedOsCryptoRng::preflight()?;
             let pin_win = PinPairingWindow::new();
             let pin = pin_win.open_with_new_pin(&mut rng, 0)?;
-            let pair_srv = wrapper.node.bind_server(kind, bind_addr, true).await?;
-            let op_srv = wrapper.node.bind_server(kind, bind_addr, false).await?;
+            let pair_srv = wrapper.node.bind_server(kind, pair_bind, true).await?;
+            let op_srv = match wrapper.node.bind_server(kind, op_bind, false).await {
+                Ok(srv) => srv,
+                Err(err) => {
+                    pair_srv.close();
+                    drop(pair_srv);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    return Err(err);
+                }
+            };
             let pair_addr = pair_srv.local_addr()?;
-            let op_addr = op_srv.local_addr()?;
+            let op_addr = match op_srv.local_addr() {
+                Ok(addr) => addr,
+                Err(err) => {
+                    pair_srv.close();
+                    op_srv.close();
+                    return Err(NodeError::Transport(err));
+                }
+            };
             Ok::<_, NodeError>((pin_win, pin, pair_srv, op_srv, pair_addr, op_addr))
         });
 
-        let Ok((pin_win, pin, pair_srv, op_srv, pair_addr, op_addr)) = init_res else {
-            return LbStatus::Faulted;
+        let (pin_win, pin, pair_srv, op_srv, pair_addr, op_addr) = match init_res {
+            Ok(v) => {
+                emit_sanitized_diag_line(&format_state_event(
+                    "receiver",
+                    DiagnosticContext {
+                        attempt: 0,
+                        utc_unix: now_unix_secs(),
+                        elapsed_ms: elapsed_ms_u64(pin_clock),
+                        transport: transport_str,
+                        listeners: "pair=open,op=open",
+                    },
+                    ConnectionFailurePhase::PairingAccept,
+                    "listeners_bound",
+                ));
+                v
+            }
+            Err(err) => {
+                let diag = classify_connection_error(ConnectionFailurePhase::PairingAccept, &err);
+                emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                    "receiver",
+                    DiagnosticContext {
+                        attempt: 0,
+                        utc_unix: now_unix_secs(),
+                        elapsed_ms: elapsed_ms_u64(pin_clock),
+                        transport: transport_str,
+                        listeners: "pair=closed,op=closed",
+                    },
+                ));
+                return LbStatus::Faulted;
+            }
         };
 
         let Ok(pin_str) = core::str::from_utf8(pin.expose_bytes()) else {
@@ -1555,13 +1706,19 @@ pub unsafe extern "C" fn lb_node_receiver_start(
             } else {
                 None
             };
+            let pin_deadline =
+                tokio::time::Instant::from_std(pin_clock + Duration::from_secs(PIN_TTL_SECS));
+            let mut attempt = 0u64;
+            let mut pair_accept_errors = 0u32;
             let accept_res = async {
                 loop {
                     if *stop_rx.borrow() {
-                        return Ok::<_, (ConnectionFailurePhase, NodeError)>(None);
+                        return Ok::<_, (u64, ConnectionFailurePhase, NodeError)>(None);
                     }
                     if pin_win.remaining_attempts(pin_clock.elapsed().as_secs()) == 0 {
+                        let _ = pin_win.close();
                         return Err((
+                            attempt,
                             ConnectionFailurePhase::Pairing,
                             NodeError::Security(
                                 lumabridge_security::error::SecurityError::PairingWindowClosed,
@@ -1570,22 +1727,101 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                     }
                     let pair_link = tokio::select! {
                         _ = stop_rx.changed() => return Ok(None),
-                        res = pair_srv.accept_link_with_clock(LUMABRIDGE_PAIR_ALPN_V1, now_unix_secs) => match res {
-                            Ok(link) => link,
-                            Err(err) => {
-                                let node_err = NodeError::Transport(err);
-                                let diag = classify_connection_error(
-                                    ConnectionFailurePhase::PairingAccept,
-                                    &node_err,
-                                );
-                                eprintln!("{}", diag.format_log_line("receiver"));
-                                continue;
+                        () = tokio::time::sleep_until(pin_deadline) => {
+                            let _ = pin_win.close();
+                            return Err((
+                                attempt,
+                                ConnectionFailurePhase::Pairing,
+                                NodeError::Security(
+                                    lumabridge_security::error::SecurityError::PairingWindowClosed,
+                                ),
+                            ));
+                        }
+                        res = pair_srv.accept_link_with_clock(LUMABRIDGE_PAIR_ALPN_V1, now_unix_secs) => {
+                            attempt = attempt.saturating_add(1);
+                            match res {
+                                Ok(link) => {
+                                    emit_sanitized_diag_line(&format_state_event(
+                                        "receiver",
+                                        DiagnosticContext {
+                                            attempt,
+                                            utc_unix: now_unix_secs(),
+                                            elapsed_ms: elapsed_ms_u64(pin_clock),
+                                            transport: transport_str,
+                                            listeners: "pair=open,op=open",
+                                        },
+                                        ConnectionFailurePhase::PairingAccept,
+                                        "pairing_link_accepted",
+                                    ));
+                                    link
+                                }
+                                Err(err) => {
+                                    pair_accept_errors = pair_accept_errors.saturating_add(1);
+                                    let node_err = NodeError::Transport(err);
+                                    let diag = classify_connection_error(
+                                        ConnectionFailurePhase::PairingAccept,
+                                        &node_err,
+                                    );
+                                    emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                                        "receiver",
+                                        DiagnosticContext {
+                                            attempt,
+                                            utc_unix: now_unix_secs(),
+                                            elapsed_ms: elapsed_ms_u64(pin_clock),
+                                            transport: transport_str,
+                                            listeners: "pair=open,op=open",
+                                        },
+                                    ));
+                                    if pair_accept_errors >= MAX_PAIR_ACCEPT_ERRORS {
+                                        let _ = pin_win.close();
+                                        return Err((
+                                            attempt,
+                                            ConnectionFailurePhase::PairingAccept,
+                                            NodeError::Transport(TransportError::LimitExceeded(
+                                                "too many failed pairing accept attempts",
+                                            )),
+                                        ));
+                                    }
+                                    let backoff = capped_accept_backoff(pair_accept_errors);
+                                    if !backoff.is_zero() {
+                                        tokio::select! {
+                                            _ = stop_rx.changed() => return Ok(None),
+                                            () = tokio::time::sleep_until(pin_deadline) => {
+                                                let _ = pin_win.close();
+                                                return Err((
+                                                    attempt,
+                                                    ConnectionFailurePhase::Pairing,
+                                                    NodeError::Security(
+                                                        lumabridge_security::error::SecurityError::PairingWindowClosed,
+                                                    ),
+                                                ));
+                                            }
+                                            () = tokio::time::sleep(backoff) => {}
+                                        }
+                                    }
+                                    continue;
+                                }
                             }
-                        },
+                        }
                     };
                     let now_ms = u64::try_from(pin_clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    match node_ref
-                        .accept_pairing_over_link(
+                    // Synchronous C/TTY consent callbacks cannot be preempted mid-read while blocked
+                    // on human input; `biased;` ensures expired deadlines win immediately when polled,
+                    // and `accept_pairing_over_link` re-checks PIN_TTL_SECS before TrustStore commit.
+                    let pair_res = tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => return Ok(None),
+                        () = tokio::time::sleep_until(pin_deadline) => {
+                            let _ = pin_win.close();
+                            return Err((
+                                attempt,
+                                ConnectionFailurePhase::Pairing,
+                                NodeError::Security(
+                                    lumabridge_security::error::SecurityError::PairingWindowClosed,
+                                ),
+                            ));
+                        }
+                        res = node_ref.accept_pairing_over_link(
                             pair_link,
                             Some(&pin_win),
                             None,
@@ -1598,48 +1834,254 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                                     p,
                                 )
                             },
-                        )
-                        .await
-                    {
-                        Ok(_) => break,
+                        ) => res,
+                    };
+                    match pair_res {
+                        Ok(_) => {
+                            emit_sanitized_diag_line(&format_state_event(
+                                "receiver",
+                                DiagnosticContext {
+                                    attempt,
+                                    utc_unix: now_unix_secs(),
+                                    elapsed_ms: elapsed_ms_u64(pin_clock),
+                                    transport: transport_str,
+                                    listeners: "pair=open,op=open",
+                                },
+                                ConnectionFailurePhase::Pairing,
+                                "pairing_succeeded",
+                            ));
+                            break;
+                        }
                         Err(err) => {
                             let diag =
                                 classify_connection_error(ConnectionFailurePhase::Pairing, &err);
-                            eprintln!("{}", diag.format_log_line("receiver"));
+                            emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                                "receiver",
+                                DiagnosticContext {
+                                    attempt,
+                                    utc_unix: now_unix_secs(),
+                                    elapsed_ms: elapsed_ms_u64(pin_clock),
+                                    transport: transport_str,
+                                    listeners: "pair=open,op=open",
+                                },
+                            ));
+                            let terminal_pin_err = matches!(
+                                err,
+                                NodeError::Security(
+                                    lumabridge_security::error::SecurityError::PinAttemptsExhausted
+                                        | lumabridge_security::error::SecurityError::PairingWindowClosed
+                                )
+                            ) || pin_win.remaining_attempts(pin_clock.elapsed().as_secs()) == 0;
+                            if terminal_pin_err {
+                                let _ = pin_win.close();
+                                return Err((attempt, ConnectionFailurePhase::Pairing, err));
+                            }
+                            pair_accept_errors = pair_accept_errors.saturating_add(1);
+                            if pair_accept_errors >= MAX_PAIR_ACCEPT_ERRORS {
+                                let _ = pin_win.close();
+                                return Err((
+                                    attempt,
+                                    ConnectionFailurePhase::Pairing,
+                                    NodeError::Transport(TransportError::LimitExceeded(
+                                        "too many failed pairing attempts",
+                                    )),
+                                ));
+                            }
+                            let backoff = capped_accept_backoff(pair_accept_errors);
+                            if !backoff.is_zero() {
+                                tokio::select! {
+                                    _ = stop_rx.changed() => return Ok(None),
+                                    () = tokio::time::sleep_until(pin_deadline) => {
+                                        let _ = pin_win.close();
+                                        return Err((
+                                            attempt,
+                                            ConnectionFailurePhase::Pairing,
+                                            NodeError::Security(
+                                                lumabridge_security::error::SecurityError::PairingWindowClosed,
+                                            ),
+                                        ));
+                                    }
+                                    () = tokio::time::sleep(backoff) => {}
+                                }
+                            }
                         }
                     }
                 }
                 pair_srv.close();
 
-                let op_link = tokio::select! {
-                    _ = stop_rx.changed() => return Ok(None),
-                    res = op_srv.accept_link_with_clock(LUMABRIDGE_ALPN_V1, now_unix_secs) => {
-                        res.map_err(|err| (ConnectionFailurePhase::OperationalAccept, NodeError::Transport(err)))?
+                let op_deadline = tokio::time::Instant::now()
+                    + Duration::from_secs(OPERATIONAL_ACCEPT_DEADLINE_SECS);
+                let mut op_accept_errors = 0u32;
+                let session = loop {
+                    if *stop_rx.borrow() {
+                        return Ok(None);
+                    }
+                    let op_link = tokio::select! {
+                        _ = stop_rx.changed() => return Ok(None),
+                        () = tokio::time::sleep_until(op_deadline) => {
+                            return Err((
+                                attempt,
+                                ConnectionFailurePhase::OperationalAccept,
+                                NodeError::Transport(TransportError::Timeout(
+                                    "operational accept timed out",
+                                )),
+                            ));
+                        }
+                        res = op_srv.accept_link_with_clock(LUMABRIDGE_ALPN_V1, now_unix_secs) => match res {
+                            Ok(link) => {
+                                emit_sanitized_diag_line(&format_state_event(
+                                    "receiver",
+                                    DiagnosticContext {
+                                        attempt,
+                                        utc_unix: now_unix_secs(),
+                                        elapsed_ms: elapsed_ms_u64(pin_clock),
+                                        transport: transport_str,
+                                        listeners: "pair=closed,op=open",
+                                    },
+                                    ConnectionFailurePhase::OperationalAccept,
+                                    "operational_link_accepted",
+                                ));
+                                link
+                            }
+                            Err(err) => {
+                                op_accept_errors = op_accept_errors.saturating_add(1);
+                                let node_err = NodeError::Transport(err);
+                                let diag = classify_connection_error(
+                                    ConnectionFailurePhase::OperationalAccept,
+                                    &node_err,
+                                );
+                                emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                                    "receiver",
+                                    DiagnosticContext {
+                                        attempt,
+                                        utc_unix: now_unix_secs(),
+                                        elapsed_ms: elapsed_ms_u64(pin_clock),
+                                        transport: transport_str,
+                                        listeners: "pair=closed,op=open",
+                                    },
+                                ));
+                                if op_accept_errors >= MAX_OP_ACCEPT_ERRORS {
+                                    return Err((
+                                        attempt,
+                                        ConnectionFailurePhase::OperationalAccept,
+                                        NodeError::Transport(TransportError::LimitExceeded(
+                                            "too many failed operational accept attempts",
+                                        )),
+                                    ));
+                                }
+                                let backoff = capped_accept_backoff(op_accept_errors);
+                                if !backoff.is_zero() {
+                                    tokio::select! {
+                                        _ = stop_rx.changed() => return Ok(None),
+                                        () = tokio::time::sleep_until(op_deadline) => {
+                                            return Err((
+                                                attempt,
+                                                ConnectionFailurePhase::OperationalAccept,
+                                                NodeError::Transport(TransportError::Timeout(
+                                                    "operational accept timed out",
+                                                )),
+                                            ));
+                                        }
+                                        () = tokio::time::sleep(backoff) => {}
+                                    }
+                                }
+                                continue;
+                            }
+                        },
+                    };
+                    let op_res = tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => return Ok(None),
+                        () = tokio::time::sleep_until(op_deadline) => {
+                            return Err((
+                                attempt,
+                                ConnectionFailurePhase::OperationalSession,
+                                NodeError::Transport(TransportError::Timeout(
+                                    "operational accept timed out",
+                                )),
+                            ));
+                        }
+                        res = node_ref.accept_operational_session(
+                            op_link,
+                            |_req, _caps| {
+                                vec![ActiveDisplayConfig {
+                                    display_id: 0,
+                                    mode: DisplayMode::Extend,
+                                    width: display_w,
+                                    height: display_h,
+                                    fps_num: display_fps_num,
+                                    fps_den: display_fps_den,
+                                    scale_milli: 1000,
+                                    rotation_deg: RotationDeg::Deg0,
+                                    codec_id: CodecId::H264,
+                                    color_format: ColorFormat::Nv12_8Bit,
+                                    initial_bitrate_bps: 15_000_000,
+                                    capture_mode: CaptureMode::WindowsIddVirtualMonitor,
+                                }]
+                            },
+                            now_unix_secs(),
+                        ) => res,
+                    };
+                    match op_res {
+                        Ok(session) => {
+                            emit_sanitized_diag_line(&format_state_event(
+                                "receiver",
+                                DiagnosticContext {
+                                    attempt,
+                                    utc_unix: now_unix_secs(),
+                                    elapsed_ms: elapsed_ms_u64(pin_clock),
+                                    transport: transport_str,
+                                    listeners: "pair=closed,op=open",
+                                },
+                                ConnectionFailurePhase::OperationalSession,
+                                "session_established",
+                            ));
+                            break session;
+                        }
+                        Err(err) => {
+                            op_accept_errors = op_accept_errors.saturating_add(1);
+                            let diag = classify_connection_error(
+                                ConnectionFailurePhase::OperationalSession,
+                                &err,
+                            );
+                            emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                                "receiver",
+                                DiagnosticContext {
+                                    attempt,
+                                    utc_unix: now_unix_secs(),
+                                    elapsed_ms: elapsed_ms_u64(pin_clock),
+                                    transport: transport_str,
+                                    listeners: "pair=closed,op=open",
+                                },
+                            ));
+                            if op_accept_errors >= MAX_OP_ACCEPT_ERRORS {
+                                return Err((
+                                    attempt,
+                                    ConnectionFailurePhase::OperationalSession,
+                                    NodeError::Transport(TransportError::LimitExceeded(
+                                        "too many failed operational session attempts",
+                                    )),
+                                ));
+                            }
+                            let backoff = capped_accept_backoff(op_accept_errors);
+                            if !backoff.is_zero() {
+                                tokio::select! {
+                                    _ = stop_rx.changed() => return Ok(None),
+                                    () = tokio::time::sleep_until(op_deadline) => {
+                                        return Err((
+                                            attempt,
+                                            ConnectionFailurePhase::OperationalSession,
+                                            NodeError::Transport(TransportError::Timeout(
+                                                "operational accept timed out",
+                                            )),
+                                        ));
+                                    }
+                                    () = tokio::time::sleep(backoff) => {}
+                                }
+                            }
+                        }
                     }
                 };
-                let session = node_ref
-                    .accept_operational_session(
-                        op_link,
-                        |_req, _caps| {
-                            vec![ActiveDisplayConfig {
-                                display_id: 0,
-                                mode: DisplayMode::Extend,
-                                width: display_w,
-                                height: display_h,
-                                fps_num: display_fps_num,
-                                fps_den: display_fps_den,
-                                scale_milli: 1000,
-                                rotation_deg: RotationDeg::Deg0,
-                                codec_id: CodecId::H264,
-                                color_format: ColorFormat::Nv12_8Bit,
-                                initial_bitrate_bps: 15_000_000,
-                                capture_mode: CaptureMode::WindowsIddVirtualMonitor,
-                            }]
-                        },
-                        now_unix_secs(),
-                    )
-                    .await
-                    .map_err(|err| (ConnectionFailurePhase::OperationalSession, err))?;
                 Ok(Some(session))
             }
             .await;
@@ -1647,19 +2089,82 @@ pub unsafe extern "C" fn lb_node_receiver_start(
             let mut session = match accept_res {
                 Ok(Some(session)) => session,
                 Ok(None) => {
-                    pair_srv.close();
-                    op_srv.close();
+                    pair_srv.close_and_wait().await;
+                    op_srv.close_and_wait().await;
+                    emit_sanitized_diag_line(&format_state_event(
+                        "receiver",
+                        DiagnosticContext {
+                            attempt,
+                            utc_unix: now_unix_secs(),
+                            elapsed_ms: elapsed_ms_u64(pin_clock),
+                            transport: transport_str,
+                            listeners: "pair=closed,op=closed",
+                        },
+                        ConnectionFailurePhase::PairingAccept,
+                        "listeners_closed",
+                    ));
+                    push_rx_event(
+                        &queue_bg,
+                        QueuedRxItem {
+                            kind: LbReceiverEventKind::SessionClosed,
+                            display_id: 0,
+                            gop_id: 0,
+                            frame_id: 0,
+                            video_flags: 0,
+                            capture_ts_us: 0,
+                            encode_done_ts_us: 0,
+                            session_id: 0,
+                            payload: Vec::new(),
+                            force_idr_requested: false,
+                        },
+                    );
                     if let Ok(mut g) = queue_bg.0.lock() {
                         g.stopped = true;
                     }
                     queue_bg.1.notify_all();
                     return;
                 }
-                Err((phase, err)) => {
+                Err((err_attempt, phase, err)) => {
                     let diag = classify_connection_error(phase, &err);
-                    eprintln!("{}", diag.format_log_line("receiver"));
-                    pair_srv.close();
-                    op_srv.close();
+                    emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                        "receiver",
+                        DiagnosticContext {
+                            attempt: err_attempt,
+                            utc_unix: now_unix_secs(),
+                            elapsed_ms: elapsed_ms_u64(pin_clock),
+                            transport: transport_str,
+                            listeners: "pair=closed,op=closed",
+                        },
+                    ));
+                    pair_srv.close_and_wait().await;
+                    op_srv.close_and_wait().await;
+                    emit_sanitized_diag_line(&format_state_event(
+                        "receiver",
+                        DiagnosticContext {
+                            attempt: err_attempt,
+                            utc_unix: now_unix_secs(),
+                            elapsed_ms: elapsed_ms_u64(pin_clock),
+                            transport: transport_str,
+                            listeners: "pair=closed,op=closed",
+                        },
+                        phase,
+                        "listeners_closed",
+                    ));
+                    push_rx_event(
+                        &queue_bg,
+                        QueuedRxItem {
+                            kind: LbReceiverEventKind::SessionClosed,
+                            display_id: 0,
+                            gop_id: 0,
+                            frame_id: 0,
+                            video_flags: 0,
+                            capture_ts_us: 0,
+                            encode_done_ts_us: 0,
+                            session_id: 0,
+                            payload: Vec::new(),
+                            force_idr_requested: false,
+                        },
+                    );
                     if let Ok(mut g) = queue_bg.0.lock() {
                         g.stopped = true;
                     }
