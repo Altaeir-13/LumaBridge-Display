@@ -181,7 +181,7 @@ begin
     echo "firewalld_state=$fw_state"
 end > "$preflight_txt"
 
-if ss -H -l -n "$ss_flag" 2>/dev/null | grep -Eq "(:$pair_port|:$op_port)([^0-9]|$)"
+if ss -H -l -n "$ss_flag" 2>/dev/null | grep -Eq "(:$pair_port|:$op_port)"'([^0-9]|$)'
     echo "[M2-RX-HARNESS] Port $pair_port or $op_port ($fw_proto) is already in use on this host." >&2
     exit 1
 end
