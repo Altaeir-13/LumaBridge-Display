@@ -272,7 +272,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     } else {
-        std::printf("[LB-LINUX-RX] Ready transport=%s pair=%s op=%s pin=%s device_id=%.12s... display=%s decode=%s\n",
+        std::printf("[LB-LINUX-RX] Ready transport=%s pair=%s op=%s pin=%s device_id=%s display=%s decode=%s\n",
                     cfg.transport.c_str(),
                     reinterpret_cast<const char*>(ep.pair_addr_utf8),
                     reinterpret_cast<const char*>(ep.op_addr_utf8),
@@ -317,6 +317,7 @@ int main(int argc, char** argv) {
             continue;
         }
         if (evt.kind == static_cast<uint32_t>(LB_RECEIVER_EVENT_KIND_SESSION_CLOSED)) {
+            std::fprintf(stderr, "[LB-LINUX-RX] Receiver session closed; shutting down.\n");
             break;
         }
         if (evt.kind == static_cast<uint32_t>(LB_RECEIVER_EVENT_KIND_PROTECTED_BLANK)) {

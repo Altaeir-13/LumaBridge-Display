@@ -8,7 +8,10 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::all, clippy::pedantic)]
 
-use lumabridge_core::diagnostics::{classify_connection_error, ConnectionFailurePhase};
+use lumabridge_core::diagnostics::{
+    classify_connection_error, emit_sanitized_diag_line, format_state_event,
+    ConnectionFailurePhase, DiagnosticContext,
+};
 use lumabridge_core::node::{LumaBridgeNode, NodeConfig, NodeError, NodeMediaEvent};
 use lumabridge_core::telemetry::SessionTelemetrySummary;
 use lumabridge_protocol::control::{
@@ -309,12 +312,21 @@ async fn run_receiver(mut args: CliArgs) -> Result<SessionTelemetrySummary, Node
     let pin_window = PinPairingWindow::new();
     let pair_clock = Instant::now();
     let generated_pin = pin_window.open_with_new_pin(&mut rng, 0)?;
-    let pair_srv = node
-        .bind_server(args.transport, args.bind_addr, true)
-        .await?;
-    let op_srv = node
-        .bind_server(args.transport, args.bind_addr, false)
-        .await?;
+    let (pair_bind, op_bind) = if args.bind_addr.port() == 0 {
+        (args.bind_addr, args.bind_addr)
+    } else {
+        let op_port = args
+            .bind_addr
+            .port()
+            .checked_add(1)
+            .ok_or(NodeError::InvalidConfig("bind port overflow for op port"))?;
+        (
+            args.bind_addr,
+            SocketAddr::new(args.bind_addr.ip(), op_port),
+        )
+    };
+    let pair_srv = node.bind_server(args.transport, pair_bind, true).await?;
+    let op_srv = node.bind_server(args.transport, op_bind, false).await?;
     let pair_addr = pair_srv.local_addr()?;
     let op_addr = op_srv.local_addr()?;
     let ready_line = Zeroizing::new({
@@ -348,26 +360,67 @@ async fn run_receiver(mut args: CliArgs) -> Result<SessionTelemetrySummary, Node
     }
     drop(ready_line);
 
+    let transport_str = match args.transport {
+        TransportKind::QuicDatagram => "quic-datagram",
+        TransportKind::QuicStream => "quic-stream",
+        TransportKind::TcpTls => "tcp-tls",
+    };
+    emit_sanitized_diag_line(&format_state_event(
+        "receiver",
+        DiagnosticContext {
+            attempt: 0,
+            utc_unix: now_unix(),
+            elapsed_ms: u64::try_from(pair_clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+            transport: transport_str,
+            listeners: "pair=open,op=open",
+        },
+        ConnectionFailurePhase::PairingAccept,
+        "listeners_bound",
+    ));
+
     let ci_auto_approve = args.ci_auto_approve_pairing;
+    let mut attempt = 0u64;
     loop {
         if pin_window.remaining_attempts(pair_clock.elapsed().as_secs()) == 0 {
-            let err = NodeError::Security(lumabridge_security::error::SecurityError::PairingState(
-                "PIN pairing attempts exhausted",
-            ));
+            let err =
+                NodeError::Security(lumabridge_security::error::SecurityError::PairingWindowClosed);
             let diag = classify_connection_error(ConnectionFailurePhase::Pairing, &err);
-            eprintln!("{}", diag.format_log_line("receiver"));
+            emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                "receiver",
+                DiagnosticContext {
+                    attempt,
+                    utc_unix: now_unix(),
+                    elapsed_ms: u64::try_from(pair_clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    transport: transport_str,
+                    listeners: "pair=closed,op=closed",
+                },
+            ));
             return Err(err);
         }
         let pair_link = match pair_srv
             .accept_link_with_clock(LUMABRIDGE_PAIR_ALPN_V1, now_unix)
             .await
         {
-            Ok(link) => link,
+            Ok(link) => {
+                attempt = attempt.saturating_add(1);
+                link
+            }
             Err(err) => {
+                attempt = attempt.saturating_add(1);
                 let node_err = NodeError::Transport(err);
                 let diag =
                     classify_connection_error(ConnectionFailurePhase::PairingAccept, &node_err);
-                eprintln!("{}", diag.format_log_line("receiver"));
+                emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                    "receiver",
+                    DiagnosticContext {
+                        attempt,
+                        utc_unix: now_unix(),
+                        elapsed_ms:
+                            u64::try_from(pair_clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        transport: transport_str,
+                        listeners: "pair=open,op=open",
+                    },
+                ));
                 continue;
             }
         };
@@ -386,48 +439,87 @@ async fn run_receiver(mut args: CliArgs) -> Result<SessionTelemetrySummary, Node
             Ok(_) => break,
             Err(err) => {
                 let diag = classify_connection_error(ConnectionFailurePhase::Pairing, &err);
-                eprintln!("{}", diag.format_log_line("receiver"));
+                emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                    "receiver",
+                    DiagnosticContext {
+                        attempt,
+                        utc_unix: now_unix(),
+                        elapsed_ms:
+                            u64::try_from(pair_clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        transport: transport_str,
+                        listeners: "pair=open,op=open",
+                    },
+                ));
             }
         }
     }
     pair_srv.close();
 
-    let op_link = op_srv
-        .accept_link_with_clock(LUMABRIDGE_ALPN_V1, now_unix)
-        .await
-        .map_err(|err| {
-            let node_err = NodeError::Transport(err);
-            let diag =
-                classify_connection_error(ConnectionFailurePhase::OperationalAccept, &node_err);
-            eprintln!("{}", diag.format_log_line("receiver"));
-            node_err
-        })?;
-    let mut session = node
-        .accept_operational_session(
-            op_link,
-            |_req, _caps| {
-                vec![ActiveDisplayConfig {
-                    display_id: 0,
-                    mode: DisplayMode::Extend,
-                    width: 1920,
-                    height: 1080,
-                    fps_num: 60,
-                    fps_den: 1,
-                    scale_milli: 1000,
-                    rotation_deg: RotationDeg::Deg0,
-                    codec_id: CodecId::H264,
-                    color_format: ColorFormat::Nv12_8Bit,
-                    initial_bitrate_bps: 12_000_000,
-                    capture_mode: CaptureMode::WindowsIddVirtualMonitor,
-                }]
-            },
-            now_unix(),
-        )
-        .await
-        .inspect_err(|err| {
-            let diag = classify_connection_error(ConnectionFailurePhase::OperationalSession, err);
-            eprintln!("{}", diag.format_log_line("receiver"));
-        })?;
+    let mut session = loop {
+        let op_link = match op_srv
+            .accept_link_with_clock(LUMABRIDGE_ALPN_V1, now_unix)
+            .await
+        {
+            Ok(link) => link,
+            Err(err) => {
+                let node_err = NodeError::Transport(err);
+                let diag =
+                    classify_connection_error(ConnectionFailurePhase::OperationalAccept, &node_err);
+                emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                    "receiver",
+                    DiagnosticContext {
+                        attempt,
+                        utc_unix: now_unix(),
+                        elapsed_ms:
+                            u64::try_from(pair_clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        transport: transport_str,
+                        listeners: "pair=closed,op=open",
+                    },
+                ));
+                continue;
+            }
+        };
+        match node
+            .accept_operational_session(
+                op_link,
+                |_req, _caps| {
+                    vec![ActiveDisplayConfig {
+                        display_id: 0,
+                        mode: DisplayMode::Extend,
+                        width: 1920,
+                        height: 1080,
+                        fps_num: 60,
+                        fps_den: 1,
+                        scale_milli: 1000,
+                        rotation_deg: RotationDeg::Deg0,
+                        codec_id: CodecId::H264,
+                        color_format: ColorFormat::Nv12_8Bit,
+                        initial_bitrate_bps: 12_000_000,
+                        capture_mode: CaptureMode::WindowsIddVirtualMonitor,
+                    }]
+                },
+                now_unix(),
+            )
+            .await
+        {
+            Ok(session) => break session,
+            Err(err) => {
+                let diag =
+                    classify_connection_error(ConnectionFailurePhase::OperationalSession, &err);
+                emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                    "receiver",
+                    DiagnosticContext {
+                        attempt,
+                        utc_unix: now_unix(),
+                        elapsed_ms:
+                            u64::try_from(pair_clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        transport: transport_str,
+                        listeners: "pair=closed,op=open",
+                    },
+                ));
+            }
+        }
+    };
 
     session.set_media_origin_synthetic(args.synthetic_media);
     let start = Instant::now();

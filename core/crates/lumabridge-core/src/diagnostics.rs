@@ -34,6 +34,8 @@ impl ConnectionFailurePhase {
 /// High-level diagnostic category distinguishing each security/transport gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionFailureCategory {
+    NetworkFirewall,
+    PinExpired,
     TlsTransportHandshake,
     CertificateValidity,
     SpkiPinning,
@@ -46,6 +48,8 @@ impl ConnectionFailureCategory {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::NetworkFirewall => "network_or_firewall",
+            Self::PinExpired => "pin_expired",
             Self::TlsTransportHandshake => "tls_transport_handshake",
             Self::CertificateValidity => "certificate_validity",
             Self::SpkiPinning => "spki_pinning",
@@ -54,6 +58,16 @@ impl ConnectionFailureCategory {
             Self::OperationalSession => "operational_session",
         }
     }
+}
+
+/// Correlated metadata attached to lifecycle state transitions and failure diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagnosticContext {
+    pub attempt: u64,
+    pub utc_unix: u64,
+    pub elapsed_ms: u64,
+    pub transport: &'static str,
+    pub listeners: &'static str,
 }
 
 /// Sanitized diagnostic record suitable for structured stderr/log emission.
@@ -75,6 +89,61 @@ impl SanitizedConnectionDiagnostic {
             self.code,
             self.detail
         )
+    }
+
+    #[must_use]
+    pub fn format_correlated_log_line(&self, role: &'static str, ctx: DiagnosticContext) -> String {
+        format!(
+            "[LB-FFI][DIAG] role={role} attempt={} utc={} elapsed_ms={} transport={} listeners={} phase={} category={} code={} detail=\"{}\"",
+            ctx.attempt,
+            ctx.utc_unix,
+            ctx.elapsed_ms,
+            ctx.transport,
+            ctx.listeners,
+            self.phase.as_str(),
+            self.category.as_str(),
+            self.code,
+            self.detail
+        )
+    }
+}
+
+/// Format a sanitized correlated lifecycle state event (`[LB-FFI][STATE]`).
+#[must_use]
+pub fn format_state_event(
+    role: &'static str,
+    ctx: DiagnosticContext,
+    phase: ConnectionFailurePhase,
+    event: &'static str,
+) -> String {
+    format!(
+        "[LB-FFI][STATE] role={role} attempt={} utc={} elapsed_ms={} transport={} listeners={} phase={} event={event}",
+        ctx.attempt,
+        ctx.utc_unix,
+        ctx.elapsed_ms,
+        ctx.transport,
+        ctx.listeners,
+        phase.as_str()
+    )
+}
+
+/// Emit a sanitized diagnostic or state line to `stderr` and optionally append to
+/// `LUMABRIDGE_DIAG_LOG_PATH` without failing or panicking on I/O errors.
+pub fn emit_sanitized_diag_line(line: &str) {
+    eprintln!("{line}");
+    let Ok(path) = std::env::var("LUMABRIDGE_DIAG_LOG_PATH") else {
+        return;
+    };
+    if path.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{line}");
     }
 }
 
@@ -177,14 +246,14 @@ fn classify_cert_or_pairing_spec(
             "SPAKE2 key exchange or confirmation failed",
         ),
         SecurityError::PinAttemptsExhausted => (
-            Cat::Spake2,
+            Cat::PinExpired,
             "pin_attempts_exhausted",
-            "pairing PIN invalidated after failed attempts",
+            "pairing PIN invalidated after 3 failed attempts",
         ),
         SecurityError::PairingWindowClosed => (
-            Cat::Spake2,
+            Cat::PinExpired,
             "pairing_window_closed",
-            "pairing window is closed or PIN expired",
+            "pairing window closed or 90s PIN TTL expired",
         ),
         SecurityError::PairingState(msg) => (Cat::Spake2, "pairing_state_error", *msg),
         SecurityError::InvalidPinFormat(msg) => (Cat::Spake2, "invalid_pin_format", *msg),
@@ -308,21 +377,36 @@ fn classify_transport_error(
             };
             (cat, "transport_handshake_failed", *msg)
         }
-        TransportError::Timeout(msg) => (Cat::TlsTransportHandshake, "transport_timeout", *msg),
+        TransportError::Timeout(msg) => match *msg {
+            "TCP connect timed out" => (Cat::NetworkFirewall, "tcp_connect_timeout", *msg),
+            "QUIC handshake timed out" | "QUIC server handshake timed out" => {
+                (Cat::NetworkFirewall, "quic_handshake_timeout", *msg)
+            }
+            "TCP TLS client handshake timed out" | "TCP TLS server handshake timed out" => (
+                Cat::TlsTransportHandshake,
+                "tcp_tls_handshake_timeout",
+                *msg,
+            ),
+            _ => (Cat::NetworkFirewall, "transport_timeout", *msg),
+        },
         TransportError::ConnectionClosed(msg) => {
-            let cat = if phase == ConnectionFailurePhase::OperationalSession {
-                Cat::OperationalSession
+            if *msg == "connection refused" {
+                (Cat::NetworkFirewall, "connection_refused_rst", *msg)
             } else {
-                Cat::TlsTransportHandshake
-            };
-            (cat, "connection_closed", *msg)
+                let cat = if phase == ConnectionFailurePhase::OperationalSession {
+                    Cat::OperationalSession
+                } else {
+                    Cat::TlsTransportHandshake
+                };
+                (cat, "connection_closed", *msg)
+            }
         }
         TransportError::RemoteErrorNotice { .. } => (
             Cat::OperationalSession,
             "remote_error_notice",
             "remote peer reported protocol error notice",
         ),
-        TransportError::Io(msg) => (Cat::TlsTransportHandshake, "transport_io_error", *msg),
+        TransportError::Io(msg) => (Cat::NetworkFirewall, "transport_io_error", *msg),
         TransportError::InvalidConfig(msg)
         | TransportError::QueueFull(msg)
         | TransportError::LimitExceeded(msg)

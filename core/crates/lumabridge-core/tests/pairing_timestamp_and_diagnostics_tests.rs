@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lumabridge_core::diagnostics::{
-    classify_connection_error, ConnectionFailureCategory, ConnectionFailurePhase,
+    classify_connection_error, emit_sanitized_diag_line, format_state_event,
+    ConnectionFailureCategory, ConnectionFailurePhase, DiagnosticContext,
 };
 use lumabridge_core::node::{LumaBridgeNode, NodeConfig, NodeError};
 use lumabridge_protocol::control::{
@@ -221,8 +222,18 @@ async fn node_pairing_and_session_succeed_when_server_starts_before_client_cert_
 }
 
 #[test]
-fn diagnostic_classifier_distinguishes_all_six_failure_categories() {
+fn diagnostic_classifier_distinguishes_all_eight_failure_categories_and_correlated_format() {
     let cases = [
+        (
+            ConnectionFailurePhase::Pairing,
+            NodeError::Transport(TransportError::Timeout("TCP connect timed out")),
+            ConnectionFailureCategory::NetworkFirewall,
+        ),
+        (
+            ConnectionFailurePhase::Pairing,
+            NodeError::Security(SecurityError::PairingWindowClosed),
+            ConnectionFailureCategory::PinExpired,
+        ),
         (
             ConnectionFailurePhase::PairingAccept,
             NodeError::Transport(TransportError::HandshakeFailed("QUIC handshake rejected")),
@@ -257,13 +268,51 @@ fn diagnostic_classifier_distinguishes_all_six_failure_categories() {
         ),
     ];
 
+    let ctx = DiagnosticContext {
+        attempt: 7,
+        utc_unix: 1_796_170_000,
+        elapsed_ms: 42,
+        transport: "quic-datagram",
+        listeners: "pair=open,op=open",
+    };
+
     for (phase, err, expected_cat) in cases {
         let diag = classify_connection_error(phase, &err);
         assert_eq!(diag.category, expected_cat);
         let line = diag.format_log_line("host");
         assert!(line.starts_with("[LB-FFI][DIAG] role=host phase="));
         assert!(line.contains(expected_cat.as_str()));
+
+        let corr = diag.format_correlated_log_line("receiver", ctx);
+        assert!(corr.contains("attempt=7"));
+        assert!(corr.contains("utc=1796170000"));
+        assert!(corr.contains("elapsed_ms=42"));
+        assert!(corr.contains("transport=quic-datagram"));
+        assert!(corr.contains("listeners=pair=open,op=open"));
+        assert!(corr.contains(expected_cat.as_str()));
     }
+
+    let state_line = format_state_event(
+        "receiver",
+        ctx,
+        ConnectionFailurePhase::PairingAccept,
+        "listeners_bound",
+    );
+    assert!(state_line.starts_with("[LB-FFI][STATE] role=receiver attempt=7 utc=1796170000"));
+    assert!(state_line.contains("event=listeners_bound"));
+
+    let log_path = std::env::temp_dir().join(format!(
+        "lb_diag_test_{}_{}.log",
+        std::process::id(),
+        now_unix()
+    ));
+    let _ = std::fs::remove_file(&log_path);
+    std::env::set_var("LUMABRIDGE_DIAG_LOG_PATH", &log_path);
+    emit_sanitized_diag_line(&state_line);
+    std::env::remove_var("LUMABRIDGE_DIAG_LOG_PATH");
+    let written = std::fs::read_to_string(&log_path).expect("diag log written");
+    assert!(written.contains("event=listeners_bound"));
+    let _ = std::fs::remove_file(&log_path);
 }
 
 #[tokio::test]
