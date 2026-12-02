@@ -222,12 +222,17 @@ async fn node_pairing_and_session_succeed_when_server_starts_before_client_cert_
 }
 
 #[test]
-fn diagnostic_classifier_distinguishes_all_eight_failure_categories_and_correlated_format() {
+fn diagnostic_classifier_distinguishes_all_nine_failure_categories_and_correlated_format() {
     let cases = [
         (
             ConnectionFailurePhase::Pairing,
             NodeError::Transport(TransportError::Timeout("TCP connect timed out")),
-            ConnectionFailureCategory::NetworkFirewall,
+            ConnectionFailureCategory::NetworkTimeout,
+        ),
+        (
+            ConnectionFailurePhase::Pairing,
+            NodeError::Transport(TransportError::ConnectionClosed("connection refused")),
+            ConnectionFailureCategory::NetworkUnreachableOrRefused,
         ),
         (
             ConnectionFailurePhase::Pairing,
@@ -276,6 +281,7 @@ fn diagnostic_classifier_distinguishes_all_eight_failure_categories_and_correlat
         listeners: "pair=open,op=open",
     };
 
+    std::env::set_var("LUMABRIDGE_CORRELATION_ID", "m2-20261202T034500Z-a1b2c3d4");
     for (phase, err, expected_cat) in cases {
         let diag = classify_connection_error(phase, &err);
         assert_eq!(diag.category, expected_cat);
@@ -284,6 +290,7 @@ fn diagnostic_classifier_distinguishes_all_eight_failure_categories_and_correlat
         assert!(line.contains(expected_cat.as_str()));
 
         let corr = diag.format_correlated_log_line("receiver", ctx);
+        assert!(corr.contains("corr=m2-20261202T034500Z-a1b2c3d4"));
         assert!(corr.contains("attempt=7"));
         assert!(corr.contains("utc=1796170000"));
         assert!(corr.contains("elapsed_ms=42"));
@@ -298,8 +305,24 @@ fn diagnostic_classifier_distinguishes_all_eight_failure_categories_and_correlat
         ConnectionFailurePhase::PairingAccept,
         "listeners_bound",
     );
-    assert!(state_line.starts_with("[LB-FFI][STATE] role=receiver attempt=7 utc=1796170000"));
+    assert!(state_line.starts_with(
+        "[LB-FFI][STATE] role=receiver corr=m2-20261202T034500Z-a1b2c3d4 attempt=7 utc=1796170000"
+    ));
     assert!(state_line.contains("event=listeners_bound"));
+
+    // Numeric PIN-like or unsafe correlation IDs must be sanitized to "none".
+    for bad_corr in ["12345678", "bad id;rm", "ab", "a\"b"] {
+        std::env::set_var("LUMABRIDGE_CORRELATION_ID", bad_corr);
+        let sanitized_state = format_state_event(
+            "host",
+            ctx,
+            ConnectionFailurePhase::Pairing,
+            "connect_start",
+        );
+        assert!(sanitized_state.contains("corr=none"));
+        assert!(!sanitized_state.contains(bad_corr));
+    }
+    std::env::remove_var("LUMABRIDGE_CORRELATION_ID");
 
     let log_path = std::env::temp_dir().join(format!(
         "lb_diag_test_{}_{}.log",

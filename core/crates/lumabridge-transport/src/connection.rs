@@ -296,6 +296,13 @@ impl TransportServer {
             ep.close();
         }
     }
+
+    /// Close server endpoints and wait for underlying QUIC driver tasks to release sockets.
+    pub async fn close_and_wait(&self) {
+        if let Self::Quic(ep) = self {
+            ep.close_and_wait().await;
+        }
+    }
 }
 
 /// Connect client link for `kind` enforcing `policy` (`Pairing`, `Trusted`, or `PinnedPeer`).

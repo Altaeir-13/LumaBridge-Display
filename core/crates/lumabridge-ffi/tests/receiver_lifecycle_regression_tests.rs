@@ -254,6 +254,242 @@ fn repro_stale_tcp_probe_on_op_port_does_not_kill_receiver() {
     assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
 }
 
+fn poll_until_session_closed(rx_sess: *mut LbReceiverSessionHandle, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let mut evt = LbReceiverMediaEvent {
+            abi: LbAbiHeader::new::<LbReceiverMediaEvent>(),
+            kind: 0,
+            display_id: 0,
+            gop_id: 0,
+            frame_id: 0,
+            video_flags: 0,
+            capture_ts_us: 0,
+            encode_done_ts_us: 0,
+            session_id: 0,
+            payload: LbOwnedBuffer {
+                data: ptr::null(),
+                len: 0,
+                capacity: 0,
+                release: None,
+                user_ctx: ptr::null_mut(),
+            },
+            force_idr_requested: 0,
+            padding_reserved: [0u8; 7],
+        };
+        if unsafe { lb_node_receiver_poll_event(rx_sess, 100, &raw mut evt) } != LbStatus::Ok {
+            return false;
+        }
+        if evt.kind == LbReceiverEventKind::SessionClosed as u32 {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn fixed_port_65535_rejected_with_invalid_argument_quic_and_tcp() {
+    for kind in [
+        LbNodeTransportKind::QuicDatagram,
+        LbNodeTransportKind::TcpTls,
+    ] {
+        let rx_cfg = make_node_cfg(LbNodeRole::Controller, kind, "PortOverflowRx");
+        let mut rx_node: *mut LbNodeHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { lb_node_create(&raw const rx_cfg, &raw mut rx_node) },
+            LbStatus::Ok
+        );
+        let start_cfg = make_rx_start_cfg(kind, "127.0.0.1:65535");
+        let mut rx_sess: *mut LbReceiverSessionHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { lb_node_receiver_start(rx_node, &raw const start_cfg, &raw mut rx_sess) },
+            LbStatus::InvalidArgument
+        );
+        assert!(rx_sess.is_null());
+        assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
+    }
+}
+
+#[test]
+fn fixed_port_second_port_collision_releases_first_socket_quic_and_tcp() {
+    for kind in [
+        LbNodeTransportKind::QuicDatagram,
+        LbNodeTransportKind::TcpTls,
+    ] {
+        let p = find_free_consecutive_ports(44100);
+        let blocker_udp = if kind == LbNodeTransportKind::TcpTls {
+            None
+        } else {
+            Some(
+                std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], p + 1)))
+                    .expect("udp p+1"),
+            )
+        };
+        let blocker_tcp = if kind == LbNodeTransportKind::TcpTls {
+            Some(
+                std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p + 1)))
+                    .expect("tcp p+1"),
+            )
+        } else {
+            None
+        };
+
+        let rx_cfg = make_node_cfg(LbNodeRole::Controller, kind, "PartialBindRx");
+        let mut rx_node: *mut LbNodeHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { lb_node_create(&raw const rx_cfg, &raw mut rx_node) },
+            LbStatus::Ok
+        );
+        let start_cfg = make_rx_start_cfg(kind, &format!("127.0.0.1:{p}"));
+        let mut rx_sess: *mut LbReceiverSessionHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { lb_node_receiver_start(rx_node, &raw const start_cfg, &raw mut rx_sess) },
+            LbStatus::Faulted
+        );
+        assert!(rx_sess.is_null());
+
+        // First socket p MUST have been released cleanly on partial bind failure.
+        if kind == LbNodeTransportKind::TcpTls {
+            let probe = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p)))
+                .expect("pair port p must be released after op_port bind failure");
+            drop(probe);
+        } else {
+            let probe = std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], p)))
+                .expect("pair port p must be released after op_port bind failure");
+            drop(probe);
+        }
+
+        drop(blocker_udp);
+        drop(blocker_tcp);
+
+        // Now both p and p+1 are free; start must succeed and stop must release both sockets.
+        assert_eq!(
+            unsafe { lb_node_receiver_start(rx_node, &raw const start_cfg, &raw mut rx_sess) },
+            LbStatus::Ok
+        );
+        assert_eq!(unsafe { lb_node_receiver_stop(rx_sess) }, LbStatus::Ok);
+        assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
+
+        if kind == LbNodeTransportKind::TcpTls {
+            let _a = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p)))
+                .expect("pair port released after stop");
+            let _b = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p + 1)))
+                .expect("op port released after stop");
+        } else {
+            let _a = std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], p)))
+                .expect("pair port released after stop");
+            let _b = std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], p + 1)))
+                .expect("op port released after stop");
+        }
+    }
+}
+
+#[test]
+fn spurious_pair_probe_flood_hits_dos_cap_and_emits_session_closed() {
+    let rx_cfg = make_node_cfg(
+        LbNodeRole::Controller,
+        LbNodeTransportKind::TcpTls,
+        "PairFloodRx",
+    );
+    let mut rx_node: *mut LbNodeHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { lb_node_create(&raw const rx_cfg, &raw mut rx_node) },
+        LbStatus::Ok
+    );
+
+    let p = find_free_consecutive_ports(44600);
+    let start_cfg = make_rx_start_cfg(LbNodeTransportKind::TcpTls, &format!("127.0.0.1:{p}"));
+    let mut rx_sess: *mut LbReceiverSessionHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { lb_node_receiver_start(rx_node, &raw const start_cfg, &raw mut rx_sess) },
+        LbStatus::Ok
+    );
+
+    let pair_sa = SocketAddr::from(([127, 0, 0, 1], p));
+    for _ in 0..20 {
+        let _ = std::net::TcpStream::connect_timeout(&pair_sa, Duration::from_millis(500));
+    }
+
+    assert!(
+        poll_until_session_closed(rx_sess, Duration::from_secs(10)),
+        "receiver must cap spurious pairing probes and emit SessionClosed without waiting 90s"
+    );
+
+    assert_eq!(unsafe { lb_node_receiver_stop(rx_sess) }, LbStatus::Ok);
+    assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
+
+    let _a = std::net::TcpListener::bind(pair_sa).expect("pair port released after DoS cap");
+    let _b = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p + 1)))
+        .expect("op port released after DoS cap");
+}
+
+#[test]
+fn spurious_op_probe_flood_hits_dos_cap_and_emits_session_closed() {
+    let rx_cfg = make_node_cfg(
+        LbNodeRole::Controller,
+        LbNodeTransportKind::TcpTls,
+        "OpFloodRx",
+    );
+    let mut rx_node: *mut LbNodeHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { lb_node_create(&raw const rx_cfg, &raw mut rx_node) },
+        LbStatus::Ok
+    );
+
+    let p = find_free_consecutive_ports(45100);
+    let start_cfg = make_rx_start_cfg(LbNodeTransportKind::TcpTls, &format!("127.0.0.1:{p}"));
+    let mut rx_sess: *mut LbReceiverSessionHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { lb_node_receiver_start(rx_node, &raw const start_cfg, &raw mut rx_sess) },
+        LbStatus::Ok
+    );
+
+    let mut ep = empty_endpoints();
+    assert_eq!(
+        unsafe { lb_node_receiver_get_endpoints(rx_sess, &raw mut ep) },
+        LbStatus::Ok
+    );
+
+    // Pair with a host pointing operational port to a closed/wrong port so pairing succeeds
+    // and leaves op_srv open, then flood op_port (p + 1) with spurious TCP closes.
+    let closed_port = find_free_consecutive_ports(45600);
+    let mut ep_bad_op = ep;
+    let bad_op_str = format!("127.0.0.1:{closed_port}");
+    ep_bad_op.op_addr_utf8 = [0u8; 64];
+    ep_bad_op.op_addr_utf8[..bad_op_str.len()].copy_from_slice(bad_op_str.as_bytes());
+
+    let host_cfg = make_node_cfg(LbNodeRole::Host, LbNodeTransportKind::TcpTls, "OpFloodHost");
+    let mut host_node: *mut LbNodeHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { lb_node_create(&raw const host_cfg, &raw mut host_node) },
+        LbStatus::Ok
+    );
+    let host_conn_cfg = make_host_conn_cfg(LbNodeTransportKind::TcpTls, &ep_bad_op, None, 5_000);
+    let mut host_sess: *mut LbHostSessionHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { lb_node_host_connect(host_node, &raw const host_conn_cfg, &raw mut host_sess) },
+        LbStatus::Faulted
+    );
+
+    let op_sa = SocketAddr::from(([127, 0, 0, 1], p + 1));
+    for _ in 0..20 {
+        let _ = std::net::TcpStream::connect_timeout(&op_sa, Duration::from_millis(500));
+    }
+
+    assert!(
+        poll_until_session_closed(rx_sess, Duration::from_secs(10)),
+        "receiver must cap spurious operational probes and emit SessionClosed before 30s"
+    );
+
+    assert_eq!(unsafe { lb_node_receiver_stop(rx_sess) }, LbStatus::Ok);
+    assert_eq!(unsafe { lb_node_destroy(host_node) }, LbStatus::Ok);
+    assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
+
+    let _a = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p)))
+        .expect("pair port released");
+    let _b = std::net::TcpListener::bind(op_sa).expect("op port released");
+}
+
 fn discover_bind_ipv4_preferring_non_loopback() -> Ipv4Addr {
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("192.0.2.1:9").is_ok() {

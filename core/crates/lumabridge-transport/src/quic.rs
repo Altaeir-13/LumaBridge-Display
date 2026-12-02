@@ -222,6 +222,12 @@ impl QuicTransportEndpoint {
     pub fn close(&self) {
         self.endpoint.close(quinn::VarInt::from_u32(0), b"closed");
     }
+
+    /// Gracefully close endpoint and wait for the background driver to release its UDP socket.
+    pub async fn close_and_wait(&self) {
+        self.endpoint.close(quinn::VarInt::from_u32(0), b"closed");
+        self.endpoint.wait_idle().await;
+    }
 }
 
 fn build_quinn_transport_config(config: &TransportConfig) -> Arc<quinn::TransportConfig> {

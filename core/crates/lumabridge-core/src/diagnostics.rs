@@ -34,7 +34,8 @@ impl ConnectionFailurePhase {
 /// High-level diagnostic category distinguishing each security/transport gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionFailureCategory {
-    NetworkFirewall,
+    NetworkTimeout,
+    NetworkUnreachableOrRefused,
     PinExpired,
     TlsTransportHandshake,
     CertificateValidity,
@@ -48,7 +49,8 @@ impl ConnectionFailureCategory {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::NetworkFirewall => "network_or_firewall",
+            Self::NetworkTimeout => "network_timeout",
+            Self::NetworkUnreachableOrRefused => "network_unreachable_or_refused",
             Self::PinExpired => "pin_expired",
             Self::TlsTransportHandshake => "tls_transport_handshake",
             Self::CertificateValidity => "certificate_validity",
@@ -58,6 +60,38 @@ impl ConnectionFailureCategory {
             Self::OperationalSession => "operational_session",
         }
     }
+}
+
+/// Sanitize a cross-host correlation identifier from operator/harness input.
+///
+/// Requires 3..=48 ASCII characters starting with `[A-Za-z]` and containing only
+/// `[A-Za-z0-9_.-]`. Rejects bare numeric PIN-like strings, whitespace, and
+/// delimiter/control characters.
+#[must_use]
+pub fn sanitize_correlation_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if !(3..=48).contains(&bytes.len()) || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// Resolve the sanitized cross-host correlation ID from `LUMABRIDGE_CORRELATION_ID`,
+/// returning `"none"` when unset or invalid.
+#[must_use]
+pub fn resolve_correlation_id() -> String {
+    std::env::var("LUMABRIDGE_CORRELATION_ID")
+        .ok()
+        .and_then(|v| sanitize_correlation_id(&v).map(str::to_owned))
+        .unwrap_or_else(|| String::from("none"))
 }
 
 /// Correlated metadata attached to lifecycle state transitions and failure diagnostics.
@@ -93,8 +127,9 @@ impl SanitizedConnectionDiagnostic {
 
     #[must_use]
     pub fn format_correlated_log_line(&self, role: &'static str, ctx: DiagnosticContext) -> String {
+        let corr = resolve_correlation_id();
         format!(
-            "[LB-FFI][DIAG] role={role} attempt={} utc={} elapsed_ms={} transport={} listeners={} phase={} category={} code={} detail=\"{}\"",
+            "[LB-FFI][DIAG] role={role} corr={corr} attempt={} utc={} elapsed_ms={} transport={} listeners={} phase={} category={} code={} detail=\"{}\"",
             ctx.attempt,
             ctx.utc_unix,
             ctx.elapsed_ms,
@@ -116,8 +151,9 @@ pub fn format_state_event(
     phase: ConnectionFailurePhase,
     event: &'static str,
 ) -> String {
+    let corr = resolve_correlation_id();
     format!(
-        "[LB-FFI][STATE] role={role} attempt={} utc={} elapsed_ms={} transport={} listeners={} phase={} event={event}",
+        "[LB-FFI][STATE] role={role} corr={corr} attempt={} utc={} elapsed_ms={} transport={} listeners={} phase={} event={event}",
         ctx.attempt,
         ctx.utc_unix,
         ctx.elapsed_ms,
@@ -378,20 +414,24 @@ fn classify_transport_error(
             (cat, "transport_handshake_failed", *msg)
         }
         TransportError::Timeout(msg) => match *msg {
-            "TCP connect timed out" => (Cat::NetworkFirewall, "tcp_connect_timeout", *msg),
+            "TCP connect timed out" => (Cat::NetworkTimeout, "tcp_connect_timeout", *msg),
             "QUIC handshake timed out" | "QUIC server handshake timed out" => {
-                (Cat::NetworkFirewall, "quic_handshake_timeout", *msg)
+                (Cat::NetworkTimeout, "quic_handshake_timeout", *msg)
             }
             "TCP TLS client handshake timed out" | "TCP TLS server handshake timed out" => (
                 Cat::TlsTransportHandshake,
                 "tcp_tls_handshake_timeout",
                 *msg,
             ),
-            _ => (Cat::NetworkFirewall, "transport_timeout", *msg),
+            _ => (Cat::NetworkTimeout, "transport_timeout", *msg),
         },
         TransportError::ConnectionClosed(msg) => {
             if *msg == "connection refused" {
-                (Cat::NetworkFirewall, "connection_refused_rst", *msg)
+                (
+                    Cat::NetworkUnreachableOrRefused,
+                    "connection_refused_rst",
+                    *msg,
+                )
             } else {
                 let cat = if phase == ConnectionFailurePhase::OperationalSession {
                     Cat::OperationalSession
@@ -406,7 +446,7 @@ fn classify_transport_error(
             "remote_error_notice",
             "remote peer reported protocol error notice",
         ),
-        TransportError::Io(msg) => (Cat::NetworkFirewall, "transport_io_error", *msg),
+        TransportError::Io(msg) => (Cat::NetworkUnreachableOrRefused, "transport_io_error", *msg),
         TransportError::InvalidConfig(msg)
         | TransportError::QueueFull(msg)
         | TransportError::LimitExceeded(msg)

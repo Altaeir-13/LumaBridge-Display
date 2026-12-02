@@ -32,7 +32,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config g++ ffmpeg xvfb \
+            cmake ninja-build pkg-config g++ ffmpeg xvfb fish \
             libavcodec-dev libavutil-dev libswscale-dev \
             libsdl2-dev libva-dev libx11-dev libxext-dev
 
@@ -61,7 +61,14 @@ jobs:
           set -euo pipefail
           cmake -S linux/receiver -B "${RUNNER_TEMP}/rx-build" -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build "${RUNNER_TEMP}/rx-build"
-          "${RUNNER_TEMP}/rx-build/lumabridge-linux-receiver-tests"
+          "${RUNNER_TEMP}/rx-build/lumabridge-linux-receiver-tests" | tee "${RUNNER_TEMP}/rx-unit-tests.log"
+          grep -Fq "[PASS] lumabridge-linux-receiver-tests (4/4)" "${RUNNER_TEMP}/rx-unit-tests.log"
+
+      - name: Validate M2 Linux Fish harness (syntax + isolated PTY mock suite)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/m2/test_m2_linux_receiver_harness.py
 
       - name: Run live two-process 1080p60 H.264 Annex-B E2E under Xvfb (QUIC & TCP+TLS)
         shell: bash
