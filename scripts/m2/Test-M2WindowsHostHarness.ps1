@@ -257,5 +257,23 @@ Assert-True (-not $norm60Args.Contains('--require-virtual-stimulus')) 'Normal mo
 Assert-True (-not $norm60Args.Contains('--stimulus-backend')) 'Normal mode omits --stimulus-backend'
 Write-Host '[PASS] 11. Normal mode preserves zero artificial stimulus flags'
 
-Write-Host '[PASS] Test-M2WindowsHostHarness (11/11)'
+# 12. ProtectedBlankAtMs/ProtectedBlankHoldMs forwarding & recovery window validation
+$blankArgs = (Build-M2HostArguments `
+    -RemoteIp '192.168.18.13' `
+    -PairPort 42421 `
+    -OpPort 42422 `
+    -Transport 'quic-datagram' `
+    -PeerDeviceIdHex $validHex `
+    -JsonSummaryPath 'C:\Temp\qual15-blank\host-summary.json' `
+    -Mode 'Qualification' `
+    -QualificationProfile '15s' `
+    -ProtectedBlankAtMs 5000 `
+    -ProtectedBlankHoldMs 1500) -join ' '
+Assert-True ($blankArgs.Contains('--lan-protected-blank-at-ms 5000 --lan-protected-blank-hold-ms 1500')) 'ProtectedBlank flags forwarded cleanly'
+Assert-Throws {
+    Build-M2HostArguments -RemoteIp '192.168.18.13' -PairPort 42421 -OpPort 42422 -Transport 'quic-datagram' -PeerDeviceIdHex $validHex -JsonSummaryPath 'C:\Temp\bad-blank.json' -Mode 'Qualification' -QualificationProfile '15s' -ProtectedBlankAtMs 13000 -ProtectedBlankHoldMs 2000
+} 'ProtectedBlank exceeding 2s post-blank recovery window on 15s profile rejected'
+Write-Host '[PASS] 12. ProtectedBlank trigger/hold forwarding and recovery window validated'
+
+Write-Host '[PASS] Test-M2WindowsHostHarness (12/12)'
 exit 0

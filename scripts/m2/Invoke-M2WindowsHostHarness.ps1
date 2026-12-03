@@ -88,6 +88,16 @@ param(
 
     [Parameter(ParameterSetName = 'Run')]
     [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateRange(0, 3590000)]
+    [int]$ProtectedBlankAtMs = 0,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateRange(250, 10000)]
+    [int]$ProtectedBlankHoldMs = 1500,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
     [string]$PipePath = '\\.\pipe\LumaBridgeFrameIpc_v1',
 
     [Parameter(ParameterSetName = 'Run')]
@@ -280,11 +290,19 @@ function Resolve-M2HostExecutionProfile {
         [int]$MinFrames = 0,
         [int]$MinNvencEncodedFrames = 0,
         [int]$StimulusFps = 60,
-        [string]$StimulusDisplay = ''
+        [string]$StimulusDisplay = '',
+        [int]$ProtectedBlankAtMs = 0,
+        [int]$ProtectedBlankHoldMs = 1500
     )
 
     if ($StimulusFps -lt 1 -or $StimulusFps -gt 120) {
         throw ("StimulusFps ({0}) must be in 1..120." -f $StimulusFps)
+    }
+    if ($ProtectedBlankAtMs -ne 0 -and ($ProtectedBlankAtMs -lt 1000 -or $ProtectedBlankAtMs -gt 3590000)) {
+        throw ("ProtectedBlankAtMs ({0}) must be 0 or in 1000..3590000." -f $ProtectedBlankAtMs)
+    }
+    if ($ProtectedBlankHoldMs -lt 250 -or $ProtectedBlankHoldMs -gt 10000) {
+        throw ("ProtectedBlankHoldMs ({0}) must be in 250..10000." -f $ProtectedBlankHoldMs)
     }
     if (($RequireWidth -gt 0 -and $RequireHeight -eq 0) -or ($RequireWidth -eq 0 -and $RequireHeight -gt 0)) {
         throw 'RequireWidth and RequireHeight must both be specified together.'
@@ -293,8 +311,8 @@ function Resolve-M2HostExecutionProfile {
         throw ("Resolution {0}x{1} is outside supported bounds (320x240..7680x4320)." -f $RequireWidth, $RequireHeight)
     }
 
-    if ($Mode -eq 'Qualification') {
-        $resolvedDurationMs = switch ($QualificationProfile) {
+    $resolvedDurationMs = if ($Mode -eq 'Qualification') {
+        switch ($QualificationProfile) {
             '15s' {
                 if ($HasExplicitDurationMs -and $DurationMs -ne 15000) {
                     throw ("QualificationProfile '15s' conflicts with -DurationMs {0}." -f $DurationMs)
@@ -311,9 +329,18 @@ function Resolve-M2HostExecutionProfile {
                 $DurationMs
             }
         }
-        if ($resolvedDurationMs -lt 1000 -or $resolvedDurationMs -gt 3600000) {
-            throw ("DurationMs ({0}) must be in 1000..3600000." -f $resolvedDurationMs)
-        }
+    }
+    else {
+        $DurationMs
+    }
+    if ($resolvedDurationMs -lt 1000 -or $resolvedDurationMs -gt 3600000) {
+        throw ("DurationMs ({0}) must be in 1000..3600000." -f $resolvedDurationMs)
+    }
+    if ($ProtectedBlankAtMs -gt 0 -and ($ProtectedBlankAtMs + $ProtectedBlankHoldMs + 2000) -gt $resolvedDurationMs) {
+        throw ("ProtectedBlankAtMs ({0}) + ProtectedBlankHoldMs ({1}) + 2000ms recovery exceeds DurationMs ({2})." -f $ProtectedBlankAtMs, $ProtectedBlankHoldMs, $resolvedDurationMs)
+    }
+
+    if ($Mode -eq 'Qualification') {
         $resolvedW = if ($RequireWidth -gt 0) { $RequireWidth } else { 1920 }
         $resolvedH = if ($RequireHeight -gt 0) { $RequireHeight } else { 1080 }
         $minFloor = [int][Math]::Floor(($resolvedDurationMs / 1000.0) * $StimulusFps * 0.8)
@@ -342,16 +369,15 @@ function Resolve-M2HostExecutionProfile {
             MinFrames               = $resolvedMinFrames
             MinNvencEncodedFrames   = $resolvedMinNvenc
             RequireValidTimestamps  = $true
+            ProtectedBlankAtMs      = $ProtectedBlankAtMs
+            ProtectedBlankHoldMs    = $ProtectedBlankHoldMs
         }
     }
 
-    if ($DurationMs -lt 1000 -or $DurationMs -gt 3600000) {
-        throw ("DurationMs ({0}) must be in 1000..3600000." -f $DurationMs)
-    }
     return [pscustomobject]@{
         Mode                    = 'Normal'
         QualificationProfile    = 'None'
-        DurationMs              = $DurationMs
+        DurationMs              = $resolvedDurationMs
         UseVisualStimulus       = $false
         RequireVirtualStimulus  = $false
         StimulusBackend         = 'none'
@@ -362,6 +388,8 @@ function Resolve-M2HostExecutionProfile {
         MinFrames               = $MinFrames
         MinNvencEncodedFrames   = $MinNvencEncodedFrames
         RequireValidTimestamps  = $false
+        ProtectedBlankAtMs      = $ProtectedBlankAtMs
+        ProtectedBlankHoldMs    = $ProtectedBlankHoldMs
     }
 }
 
@@ -385,7 +413,9 @@ function Build-M2HostArguments {
         [int]$MinNvencEncodedFrames = 0,
         [int]$StimulusFps = 60,
         [string]$StimulusDisplay = '',
-        [string]$CorrelationId = ''
+        [string]$CorrelationId = '',
+        [int]$ProtectedBlankAtMs = 0,
+        [int]$ProtectedBlankHoldMs = 1500
     )
     $validatedIp = Assert-M2Ipv4Address -IpText $RemoteIp
     $ports = Resolve-M2HostPorts -PairPort $PairPort -OpPort $OpPort
@@ -409,7 +439,9 @@ function Build-M2HostArguments {
         -MinFrames $MinFrames `
         -MinNvencEncodedFrames $MinNvencEncodedFrames `
         -StimulusFps $StimulusFps `
-        -StimulusDisplay $StimulusDisplay
+        -StimulusDisplay $StimulusDisplay `
+        -ProtectedBlankAtMs $ProtectedBlankAtMs `
+        -ProtectedBlankHoldMs $ProtectedBlankHoldMs
 
     $argsOut = New-Object System.Collections.Generic.List[string]
     foreach ($tok in @(
@@ -469,6 +501,13 @@ function Build-M2HostArguments {
         '--lan-peer-id', $pinnedHex
     )) {
         $argsOut.Add($tok)
+    }
+
+    if ($profile.ProtectedBlankAtMs -gt 0) {
+        $argsOut.Add('--lan-protected-blank-at-ms')
+        $argsOut.Add([string]$profile.ProtectedBlankAtMs)
+        $argsOut.Add('--lan-protected-blank-hold-ms')
+        $argsOut.Add([string]$profile.ProtectedBlankHoldMs)
     }
     return $argsOut.ToArray()
 }
@@ -591,7 +630,9 @@ if ($MyInvocation.InvocationName -ne '.') {
         -MinFrames $MinFrames `
         -MinNvencEncodedFrames $MinNvencEncodedFrames `
         -StimulusFps $StimulusFps `
-        -StimulusDisplay $StimulusDisplay
+        -StimulusDisplay $StimulusDisplay `
+        -ProtectedBlankAtMs $ProtectedBlankAtMs `
+        -ProtectedBlankHoldMs $ProtectedBlankHoldMs
 
     $preflight = [ordered]@{
         correlation_id           = $resolvedCorrId
@@ -673,6 +714,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         -MinNvencEncodedFrames $MinNvencEncodedFrames `
         -StimulusFps $StimulusFps `
         -StimulusDisplay $StimulusDisplay `
+        -ProtectedBlankAtMs $ProtectedBlankAtMs `
+        -ProtectedBlankHoldMs $ProtectedBlankHoldMs `
         -CorrelationId $resolvedCorrId
 
     $prevDiagEnv = $env:LUMABRIDGE_DIAG_LOG_PATH

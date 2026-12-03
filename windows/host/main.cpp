@@ -227,6 +227,8 @@ PrintUsage()
         "  --lan-pin-stdin                  Read 8-digit pairing PIN securely from stdin without CLI arg exposure\n"
         "  --lan-peer-id <64-hex>           Optional expected 64-hex receiver DeviceId\n"
         "  --lan-transport <mode>           quic-datagram|quic-stream|tcp-tls (default: quic-datagram)\n"
+        "  --lan-protected-blank-at-ms <ms> Optional mid-session ProtectedBlank trigger time in ms (0=disabled, 1000..3590000)\n"
+        "  --lan-protected-blank-hold-ms <ms> Video hold duration after mid-session ProtectedBlank in ms (default: 1500, 250..10000)\n"
 #endif
         "  --help                           Show this help message\n");
 }
@@ -608,7 +610,10 @@ WriteJsonSummary(
     DWORD logicalProcessorCount,
     const HostGateConfig& gateConfig,
     const HostGateEvaluation& gateEval,
-    HRESULT runResult
+    HRESULT runResult,
+    uint32_t midSessionProtectedBlanksSent,
+    uint32_t midSessionProtectedBlankRequestedAtMs,
+    uint32_t midSessionProtectedBlankHoldMs
     )
 {
     if (jsonPath.empty())
@@ -1001,6 +1006,9 @@ WriteJsonSummary(
         << "    \"ResolutionOk\": " << (gateEval.ResolutionOk ? "true" : "false") << ",\n"
         << "    \"OverallExitOk\": " << (gateEval.OverallExitOk ? "true" : "false") << "\n"
         << "  },\n"
+        << "  \"MidSessionProtectedBlanksSent\": " << midSessionProtectedBlanksSent << ",\n"
+        << "  \"MidSessionProtectedBlankRequestedAtMs\": " << midSessionProtectedBlankRequestedAtMs << ",\n"
+        << "  \"MidSessionProtectedBlankHoldMs\": " << midSessionProtectedBlankHoldMs << ",\n"
         << "  \"SummaryComplete\": true\n"
         << "}\n";
 
@@ -1037,6 +1045,9 @@ wmain(
     uint32_t prewarmWidth = 1920U;
     uint32_t prewarmHeight = 1080U;
     HostGateConfig gateConfig{};
+    uint32_t lanProtectedBlankAtMs = 0U;
+    uint32_t lanProtectedBlankHoldMs = 1500U;
+    uint32_t midSessionProtectedBlanksSent = 0U;
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
     lumabridge::host::M2LanStreamConfig lanConfig{};
     struct PinScopeGuard {
@@ -1427,6 +1438,26 @@ wmain(
         {
             lanConfig.transport = NarrowAsciiFromWide(argv[++i]);
         }
+        else if (arg == L"--lan-protected-blank-at-ms" && (i + 1) < argc)
+        {
+            uint64_t val = 0ULL;
+            if (!ParseUnsigned64(argv[++i], val) || (val != 0ULL && (val < 1000ULL || val > 3590000ULL)))
+            {
+                std::fprintf(stderr, "Invalid --lan-protected-blank-at-ms value (expected 0 or 1000..3590000).\n");
+                return EXIT_FAILURE;
+            }
+            lanProtectedBlankAtMs = static_cast<uint32_t>(val);
+        }
+        else if (arg == L"--lan-protected-blank-hold-ms" && (i + 1) < argc)
+        {
+            uint64_t val = 0ULL;
+            if (!ParseUnsigned64(argv[++i], val) || val < 250ULL || val > 10000ULL)
+            {
+                std::fprintf(stderr, "Invalid --lan-protected-blank-hold-ms value (expected 250..10000).\n");
+                return EXIT_FAILURE;
+            }
+            lanProtectedBlankHoldMs = static_cast<uint32_t>(val);
+        }
 #endif
         else
         {
@@ -1505,7 +1536,10 @@ wmain(
                 logicalCpuCount,
                 gateConfig,
                 preGateEval,
-                E_FAIL);
+                E_FAIL,
+                midSessionProtectedBlanksSent,
+                lanProtectedBlankAtMs,
+                lanProtectedBlankHoldMs);
             std::fflush(stdout);
             std::fflush(stderr);
             return EXIT_FAILURE;
@@ -1684,6 +1718,12 @@ wmain(
     const ProcessResourceSample hostStartSample = SampleProcessResources(GetCurrentProcessId(), consumer.GetD3d11Device());
     ProcessResourceSample serverStartSample{};
     bool serverBaselineCaptured = false;
+#ifdef LUMABRIDGE_ENABLE_FFI_POC
+    bool midSessionBlankSent = false;
+    bool midSessionBlankHoldActive = false;
+    bool midSessionBlankWaitingForIdr = false;
+    uint64_t midSessionBlankReleaseQpc = 0ULL;
+#endif
 
     const HRESULT runHr = consumer.RunLoop(
         stopEvent,
@@ -1741,7 +1781,14 @@ wmain(
          , &lanStreamer,
          hostQpcFreq,
          lanStartQpc,
-         stopEvent
+         stopEvent,
+         lanProtectedBlankAtMs,
+         lanProtectedBlankHoldMs,
+         &midSessionBlankSent,
+         &midSessionBlankHoldActive,
+         &midSessionBlankWaitingForIdr,
+         &midSessionBlankReleaseQpc,
+         &midSessionProtectedBlanksSent
 #endif
          ](
             const lumabridge::ipc::FrameIpcGpuFrameHeader& gpuHeader,
@@ -1845,27 +1892,81 @@ wmain(
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
                 if (lanStreamer.IsRunning())
                 {
-                    bool remoteForceIdr = false;
-                    uint32_t newBitrateBps = 0U;
-                    bool remoteClosed = false;
-                    (void)lanStreamer.SubmitEncodedPacket(
-                        pkt,
-                        hostQpcFreq,
-                        lanStartQpc,
-                        &remoteForceIdr,
-                        &newBitrateBps,
-                        &remoteClosed);
-                    if (remoteForceIdr)
+                    const uint64_t nowQpc = QueryHostQpcNow();
+                    const uint64_t qpcFreqSafe = (hostQpcFreq > 0ULL) ? hostQpcFreq : 10000000ULL;
+                    const uint64_t elapsedMs =
+                        (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000ULL) / qpcFreqSafe) : 0ULL;
+                    const uint64_t nowUs =
+                        (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000000ULL) / qpcFreqSafe) : 0ULL;
+
+                    if (lanProtectedBlankAtMs > 0U &&
+                        !midSessionBlankSent &&
+                        elapsedMs >= static_cast<uint64_t>(lanProtectedBlankAtMs))
                     {
-                        nvencEncoder.RequestForceIdrOnNextFrame();
+                        if (lanStreamer.SendProtectedBlank(nowUs))
+                        {
+                            ++midSessionProtectedBlanksSent;
+                            midSessionBlankSent = true;
+                            midSessionBlankHoldActive = true;
+                            midSessionBlankReleaseQpc =
+                                nowQpc + ((static_cast<uint64_t>(lanProtectedBlankHoldMs) * qpcFreqSafe) / 1000ULL);
+                            std::printf(
+                                "[LB-HOST] Mid-session ProtectedBlank sent at %llums, holding video for %ums\n",
+                                static_cast<unsigned long long>(elapsedMs),
+                                lanProtectedBlankHoldMs);
+                        }
                     }
-                    if (newBitrateBps >= 1000000U)
+
+                    bool skipSubmitForBlankHold = false;
+                    if (midSessionBlankHoldActive)
                     {
-                        (void)nvencEncoder.UpdateDynamicBitrate(newBitrateBps);
+                        if (nowQpc < midSessionBlankReleaseQpc)
+                        {
+                            skipSubmitForBlankHold = true;
+                        }
+                        else
+                        {
+                            midSessionBlankHoldActive = false;
+                            midSessionBlankWaitingForIdr = true;
+                            nvencEncoder.RequestForceIdrOnNextFrame();
+                        }
                     }
-                    if (remoteClosed)
+                    if (midSessionBlankWaitingForIdr)
                     {
-                        (void)SetEvent(stopEvent);
+                        if (pkt.IsKeyFrame)
+                        {
+                            midSessionBlankWaitingForIdr = false;
+                        }
+                        else
+                        {
+                            skipSubmitForBlankHold = true;
+                        }
+                    }
+
+                    if (!skipSubmitForBlankHold)
+                    {
+                        bool remoteForceIdr = false;
+                        uint32_t newBitrateBps = 0U;
+                        bool remoteClosed = false;
+                        (void)lanStreamer.SubmitEncodedPacket(
+                            pkt,
+                            hostQpcFreq,
+                            lanStartQpc,
+                            &remoteForceIdr,
+                            &newBitrateBps,
+                            &remoteClosed);
+                        if (remoteForceIdr)
+                        {
+                            nvencEncoder.RequestForceIdrOnNextFrame();
+                        }
+                        if (newBitrateBps >= 1000000U)
+                        {
+                            (void)nvencEncoder.UpdateDynamicBitrate(newBitrateBps);
+                        }
+                        if (remoteClosed)
+                        {
+                            (void)SetEvent(stopEvent);
+                        }
                     }
                 }
 #endif
@@ -1989,7 +2090,10 @@ wmain(
         logicalCpuCount,
         gateConfig,
         gateEval,
-        runHr);
+        runHr,
+        midSessionProtectedBlanksSent,
+        lanProtectedBlankAtMs,
+        lanProtectedBlankHoldMs);
 
     std::printf(
         "[LB-HOST] Summary: hr=0x%08lX exit=%s normal=%u healthy=%u qpcOk=%u durOk=%u session=%llu serverPid=%u connects=%llu reconnects=%llu "
