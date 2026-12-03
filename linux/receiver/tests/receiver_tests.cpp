@@ -433,8 +433,7 @@ TestOutcomeDetail TestF17DrainAccountingEagainResidualsAndFailures(
         stats.packetsSubmitted = 4ULL;
         stats.framesDecoded = 2ULL;
         stats.inFlightPackets = 2ULL;
-        uint64_t submitted = 4ULL;
-        uint64_t decoded = 2ULL;
+        uint64_t pending = 2ULL;
         int sendCalls = 0;
         int recvCalls = 0;
         bool flushed = false;
@@ -442,8 +441,7 @@ TestOutcomeDetail TestF17DrainAccountingEagainResidualsAndFailures(
 
         const bool ok = ExecuteEndOfStreamDrain(
             stats,
-            submitted,
-            decoded,
+            pending,
             [&]() -> DrainStepStatus {
                 ++sendCalls;
                 if (sendCalls <= 2) {
@@ -482,15 +480,13 @@ TestOutcomeDetail TestF17DrainAccountingEagainResidualsAndFailures(
         stats.packetsSubmitted = 5ULL;
         stats.framesDecoded = 2ULL;
         stats.inFlightPackets = 3ULL;
-        uint64_t submitted = 5ULL;
-        uint64_t decoded = 2ULL;
+        uint64_t pending = 3ULL;
         bool flushed = false;
         std::string err{};
 
         const bool ok = ExecuteEndOfStreamDrain(
             stats,
-            submitted,
-            decoded,
+            pending,
             [&]() -> DrainStepStatus { return DrainStepStatus::Eagain; },
             [&]() -> DrainStepStatus { return DrainStepStatus::Eagain; },
             [&]() { flushed = true; },
@@ -510,15 +506,13 @@ TestOutcomeDetail TestF17DrainAccountingEagainResidualsAndFailures(
         stats.packetsSubmitted = 4ULL;
         stats.framesDecoded = 1ULL;
         stats.inFlightPackets = 3ULL;
-        uint64_t submitted = 4ULL;
-        uint64_t decoded = 1ULL;
+        uint64_t pending = 3ULL;
         bool flushed = false;
         std::string err{};
 
         const bool ok = ExecuteEndOfStreamDrain(
             stats,
-            submitted,
-            decoded,
+            pending,
             [&]() -> DrainStepStatus { return DrainStepStatus::Error; },
             [&]() -> DrainStepStatus { return DrainStepStatus::Eof; },
             [&]() { flushed = true; },
@@ -538,16 +532,14 @@ TestOutcomeDetail TestF17DrainAccountingEagainResidualsAndFailures(
         stats.packetsSubmitted = 4ULL;
         stats.framesDecoded = 1ULL;
         stats.inFlightPackets = 3ULL;
-        uint64_t submitted = 4ULL;
-        uint64_t decoded = 1ULL;
+        uint64_t pending = 3ULL;
         int rxCalls = 0;
         bool flushed = false;
         std::string err{};
 
         const bool ok = ExecuteEndOfStreamDrain(
             stats,
-            submitted,
-            decoded,
+            pending,
             [&]() -> DrainStepStatus { return DrainStepStatus::Eof; },
             [&]() -> DrainStepStatus {
                 ++rxCalls;
@@ -580,16 +572,14 @@ TestOutcomeDetail TestF17DrainAccountingEagainResidualsAndFailures(
         stats.packetsSubmitted = 3ULL;
         stats.framesDecoded = 1ULL;
         stats.inFlightPackets = 2ULL;
-        uint64_t submitted = 3ULL;
-        uint64_t decoded = 1ULL;
+        uint64_t pending = 2ULL;
         int rxCalls = 0;
         bool flushed = false;
         std::string err{};
 
         const bool ok = ExecuteEndOfStreamDrain(
             stats,
-            submitted,
-            decoded,
+            pending,
             [&]() -> DrainStepStatus { return DrainStepStatus::Eof; },
             [&]() -> DrainStepStatus {
                 ++rxCalls;
@@ -609,7 +599,36 @@ TestOutcomeDetail TestF17DrainAccountingEagainResidualsAndFailures(
         LB_CHECK(stats.UnresolvedPendingPackets() == 1ULL);
     }
 
-    // (g) Real FFmpeg buffered packet (inFlightPackets == 1) drained cleanly on EOF
+    // (g) Multi-frame packet cannot mask a later residual pending packet
+    {
+        DecoderStats stats{};
+        // Packet 1 produced 2 frames (clamped pending=0, extraFramesBeyondSubmitted=1);
+        // Packet 2 is still in flight (pending=1) and produces 0 frames on EOF.
+        stats.packetsSubmitted = 2ULL;
+        stats.framesDecoded = 2ULL;
+        stats.extraFramesBeyondSubmitted = 1ULL;
+        stats.inFlightPackets = 1ULL;
+        uint64_t pending = 1ULL;
+        bool flushed = false;
+        std::string err{};
+
+        const bool ok = ExecuteEndOfStreamDrain(
+            stats,
+            pending,
+            [&]() -> DrainStepStatus { return DrainStepStatus::Eof; },
+            [&]() -> DrainStepStatus { return DrainStepStatus::Eof; },
+            [&]() { flushed = true; },
+            err);
+
+        LB_CHECK(ok);
+        LB_CHECK(flushed);
+        LB_CHECK(stats.drainState == DrainState::CompletedWithResiduals);
+        LB_CHECK(stats.extraFramesBeyondSubmitted == 1ULL);
+        LB_CHECK(stats.residualPacketsAfterDrain == 1ULL);
+        LB_CHECK(stats.UnresolvedPendingPackets() == 1ULL);
+    }
+
+    // (h) Real FFmpeg buffered packet (inFlightPackets == 1) drained cleanly on EOF
     if (bufferedUnits.empty()) {
         return {TestOutcome::Skip, skipReason};
     }
@@ -786,6 +805,33 @@ TestOutcomeDetail TestF19RecoveryGopLossSecondBlankAndShutdownGating() {
     LB_CHECK(!recovery.OnPacketDecoded(true, 13U, true, 1U));
     LB_CHECK(recovery.State() == ProtectedBlankRecoveryState::Normal);
     LB_CHECK(recovery.ShouldDrainOnSessionClose());
+
+    // Normative gopId == 0 initialization: IDR(0) accepted without image -> P(1) rejected
+    recovery.OnProtectedBlank();
+    LB_CHECK(recovery.EvaluateIncomingPacket(true, 0U) == PacketGateAction::SubmitToDecoder);
+    LB_CHECK(!recovery.OnPacketDecoded(true, 0U, true, 0U));
+    LB_CHECK(recovery.State() == ProtectedBlankRecoveryState::BlankKeyframeAcceptedAwaitingImage);
+    LB_CHECK(recovery.EvaluateIncomingPacket(false, 1U) == PacketGateAction::FlushAndDropGopMismatch);
+    LB_CHECK(recovery.State() == ProtectedBlankRecoveryState::BlankAwaitingKeyframe);
+
+    // Normative u16 wraparound 65535 -> 0: IDR(65535) accepted without image -> P(0) rejected
+    LB_CHECK(recovery.EvaluateIncomingPacket(true, 65535U) == PacketGateAction::SubmitToDecoder);
+    LB_CHECK(!recovery.OnPacketDecoded(true, 65535U, true, 0U));
+    LB_CHECK(recovery.EvaluateIncomingPacket(false, 0U) == PacketGateAction::FlushAndDropGopMismatch);
+    LB_CHECK(recovery.State() == ProtectedBlankRecoveryState::BlankAwaitingKeyframe);
+
+    // Superseding IDR with different GOP during BlankKeyframeAcceptedAwaitingImage must flush first
+    LB_CHECK(recovery.EvaluateIncomingPacket(true, 65535U) == PacketGateAction::SubmitToDecoder);
+    LB_CHECK(!recovery.OnPacketDecoded(true, 65535U, true, 0U));
+    LB_CHECK(recovery.EvaluateIncomingPacket(true, 0U) == PacketGateAction::FlushAndSubmitKeyframe);
+    LB_CHECK(recovery.SupersededRecoveryResets() == 1ULL);
+    LB_CHECK(recovery.State() == ProtectedBlankRecoveryState::BlankAwaitingKeyframe);
+    // Failed decode on post-blank keyframe keeps blank active and requests flush
+    LB_CHECK(recovery.OnPacketDecoded(true, 0U, false, 1U));
+    LB_CHECK(recovery.IsProtectedBlankActive());
+    // Successful recovery on GOP 0
+    LB_CHECK(!recovery.OnPacketDecoded(true, 0U, true, 1U));
+    LB_CHECK(recovery.State() == ProtectedBlankRecoveryState::Normal);
     return {TestOutcome::Pass, {}};
 }
 

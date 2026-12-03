@@ -33,12 +33,17 @@ struct DecodedRgbaFrame {
     std::vector<uint8_t> bgraPixels{};
 };
 
+/// H.264/libavcodec does not enforce 1:1 packet-to-frame bijection: `inFlightPackets` and
+/// `residualPacketsAfterDrain` track the non-negative 1-AU-per-packet balance, while
+/// `extraFramesBeyondSubmitted` records frames produced beyond pending submitted packets so
+/// multi-frame packets never mask subsequent in-flight packets.
 struct DecoderStats {
     bool vaapiActive{false};
     std::string backendName{"uninitialized"};
     uint64_t packetsSubmitted{0ULL};
     uint64_t framesDecoded{0ULL};
     uint64_t framesDecodedDuringDrain{0ULL};
+    uint64_t extraFramesBeyondSubmitted{0ULL};
     uint64_t eagainRetries{0ULL};
     uint64_t sendDrops{0ULL};
     uint64_t decodeErrors{0ULL};
@@ -58,8 +63,7 @@ struct DecoderStats {
 /// Executes end-of-stream drain accounting without discarding residual or failed packets.
 bool ExecuteEndOfStreamDrain(
     DecoderStats& stats,
-    uint64_t& submittedSinceFlush,
-    uint64_t& decodedSinceFlush,
+    uint64_t& pendingPacketsSinceFlush,
     const std::function<DrainStepStatus()>& sendEof,
     const std::function<DrainStepStatus()>& receiveFrame,
     const std::function<void()>& flushCodec,
@@ -90,11 +94,12 @@ public:
     DecoderStats GetStats() const noexcept { return m_stats; }
 
 private:
+    DrainStepStatus ReceiveAndConvertOneFrame(
+        std::vector<DecodedRgbaFrame>& outFrames,
+        std::string& outError);
     bool DrainAvailableFrames(
         std::vector<DecodedRgbaFrame>& outFrames,
-        bool isEofDrain,
-        std::string& outError,
-        bool* outReachedEof = nullptr);
+        std::string& outError);
 
     struct Impl;
     Impl* m_impl{nullptr};

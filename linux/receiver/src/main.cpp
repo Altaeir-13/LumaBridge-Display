@@ -413,7 +413,12 @@ int main(int argc, char** argv) {
                 if (gateAction == PacketGateAction::FlushAndDropGopMismatch) {
                     decoder.FlushForProtectedBlank();
                     pendingDecodeUs = 0ULL;
-                } else if (gateAction == PacketGateAction::SubmitToDecoder) {
+                } else if (gateAction == PacketGateAction::SubmitToDecoder ||
+                           gateAction == PacketGateAction::FlushAndSubmitKeyframe) {
+                    if (gateAction == PacketGateAction::FlushAndSubmitKeyframe) {
+                        decoder.FlushForProtectedBlank();
+                        pendingDecodeUs = 0ULL;
+                    }
                     const auto d0 = std::chrono::steady_clock::now();
                     std::vector<DecodedRgbaFrame> decodedFrames{};
                     std::string decErr{};
@@ -536,11 +541,13 @@ int main(int argc, char** argv) {
     combinedReport += "  \"decoder_drain_completions\": " + std::to_string(finalDec.drainCompletions) + ",\n";
     combinedReport += "  \"decoder_drain_failures\": " + std::to_string(finalDec.drainFailures) + ",\n";
     combinedReport += "  \"decoder_residual_packets_after_drain\": " + std::to_string(finalDec.residualPacketsAfterDrain) + ",\n";
+    combinedReport += "  \"decoder_extra_frames_beyond_submitted\": " + std::to_string(finalDec.extraFramesBeyondSubmitted) + ",\n";
     combinedReport += "  \"decoder_unresolved_pending_packets\": " + std::to_string(unresolvedDecoderPending) + ",\n";
     combinedReport += "  \"protected_blank_state\": \"" + std::string(ProtectedBlankRecoveryStateName(blankRecovery.State())) + "\",\n";
     combinedReport += "  \"post_blank_keyframes_accepted\": " + std::to_string(blankRecovery.KeyframesAccepted()) + ",\n";
     combinedReport += "  \"post_blank_images_recovered\": " + std::to_string(blankRecovery.ImagesRecovered()) + ",\n";
     combinedReport += "  \"post_blank_gop_mismatch_resets\": " + std::to_string(blankRecovery.GopMismatchResets()) + ",\n";
+    combinedReport += "  \"post_blank_superseded_recovery_resets\": " + std::to_string(blankRecovery.SupersededRecoveryResets()) + ",\n";
     combinedReport += "  \"frames_dropped_post_blank_non_idr\": " + std::to_string(blankRecovery.DroppedNonIdr()) + ",\n";
     combinedReport += "  \"frames_discarded_tail_after_max_frames\": " + std::to_string(framesDiscardedTailAfterMaxFrames) + ",\n";
     combinedReport += "  \"empty_payload_drops\": " + std::to_string(emptyPayloadDrops) + ",\n";
