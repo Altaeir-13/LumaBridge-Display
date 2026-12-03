@@ -103,7 +103,7 @@ jobs:
             done
 
             "$TX_BIN" --mode host --transport "$TRANS" --rendezvous-in "$RDV" \
-              --h264-annexb-file "$SAMPLE_H264" --frames 30 --fps 60 --send-blank-end \
+              --h264-annexb-file "$SAMPLE_H264" --frames 30 --fps 30 --send-blank-end \
               --ci-auto-approve-pairing --json-report "$TX_JSON"
 
             wait "$RX_PID"
