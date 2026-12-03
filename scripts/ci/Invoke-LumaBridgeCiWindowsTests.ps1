@@ -825,7 +825,7 @@ try {
                     foreach ($line in $scrubbedM2Out) { Write-Host ("  {0}" -f $line) }
                 }
                 else {
-                    Write-Host '[PASS] Test-M2WindowsHostHarness (8/8)' -ForegroundColor Green
+                    Write-Host '[PASS] Test-M2WindowsHostHarness (11/11)' -ForegroundColor Green
                 }
             }
         }

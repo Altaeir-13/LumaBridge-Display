@@ -189,5 +189,73 @@ finally {
     Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host '[PASS] Test-M2WindowsHostHarness (8/8)'
+# 9. Qualification mode 15s profile enforces DXGI stimulus, 1920x1080, min-frames 720, timestamps, and run-id
+$qual15Args = (Build-M2HostArguments `
+    -RemoteIp '192.168.18.13' `
+    -PairPort 42421 `
+    -OpPort 42422 `
+    -Transport 'quic-datagram' `
+    -PeerDeviceIdHex $validHex `
+    -JsonSummaryPath 'C:\Temp\qual15\host-summary.json' `
+    -Mode 'Qualification' `
+    -QualificationProfile '15s' `
+    -CorrelationId 'm2-qual-15s') -join ' '
+foreach ($qTok in @(
+    '--duration-ms 15000',
+    '--run-id m2-qual-15s',
+    '--visual-stimulus',
+    '--require-virtual-stimulus',
+    '--stimulus-backend dxgi',
+    '--stimulus-fps 60',
+    '--require-width 1920',
+    '--require-height 1080',
+    '--min-frames 720',
+    '--min-nvenc-encoded-frames 720',
+    '--require-valid-timestamps'
+)) {
+    Assert-True ($qual15Args.Contains($qTok)) ("Qualification 15s missing required token: $qTok (got: $qual15Args)")
+}
+Write-Host '[PASS] 9. Qualification mode 15s enforces DXGI stimulus, 1080p, and 720-frame floor'
+
+# 10. Qualification mode 60s profile enforces 2880-frame floor & rejects lowering gates or half-specified resolution
+$qual60Args = (Build-M2HostArguments `
+    -RemoteIp '192.168.18.13' `
+    -PairPort 42421 `
+    -OpPort 42422 `
+    -Transport 'quic-datagram' `
+    -PeerDeviceIdHex $validHex `
+    -JsonSummaryPath 'C:\Temp\qual60\host-summary.json' `
+    -Mode 'Qualification' `
+    -QualificationProfile '60s') -join ' '
+Assert-True ($qual60Args.Contains('--duration-ms 60000')) 'Qualification 60s sets 60000ms'
+Assert-True ($qual60Args.Contains('--min-frames 2880')) 'Qualification 60s sets min-frames 2880'
+Assert-True ($qual60Args.Contains('--min-nvenc-encoded-frames 2880')) 'Qualification 60s sets min-nvenc-encoded-frames 2880'
+Assert-Throws {
+    Build-M2HostArguments -RemoteIp '192.168.18.13' -PairPort 42421 -OpPort 42422 -Transport 'quic-datagram' -PeerDeviceIdHex $validHex -JsonSummaryPath 'C:\Temp\bad.json' -Mode 'Qualification' -QualificationProfile '60s' -MinFrames 100
+} 'Qualification mode rejects lowering MinFrames below floor'
+Assert-Throws {
+    Build-M2HostArguments -RemoteIp '192.168.18.13' -PairPort 42421 -OpPort 42422 -Transport 'quic-datagram' -PeerDeviceIdHex $validHex -JsonSummaryPath 'C:\Temp\bad.json' -Mode 'Qualification' -QualificationProfile '15s' -DurationMs 60000 -HasExplicitDurationMs $true
+} 'Qualification profile conflict with DurationMs rejected'
+Assert-Throws {
+    Build-M2HostArguments -RemoteIp '192.168.18.13' -PairPort 42421 -OpPort 42422 -Transport 'quic-datagram' -PeerDeviceIdHex $validHex -JsonSummaryPath 'C:\Temp\bad.json' -Mode 'Qualification' -RequireWidth 1920 -RequireHeight 0
+} 'Half-specified resolution rejected'
+Write-Host '[PASS] 10. Qualification mode 60s enforces 2880-frame floor and rejects lowered gates'
+
+# 11. Normal mode preserves zero artificial stimulus flags across 15s and 60s runs
+$norm60Args = (Build-M2HostArguments `
+    -RemoteIp '192.168.18.13' `
+    -PairPort 42421 `
+    -OpPort 42422 `
+    -Transport 'quic-datagram' `
+    -PeerDeviceIdHex $validHex `
+    -JsonSummaryPath 'C:\Temp\norm60\host-summary.json' `
+    -Mode 'Normal' `
+    -DurationMs 60000) -join ' '
+Assert-True ($norm60Args.Contains('--duration-ms 60000')) 'Normal mode supports 60000ms'
+Assert-True (-not $norm60Args.Contains('--visual-stimulus')) 'Normal mode omits --visual-stimulus'
+Assert-True (-not $norm60Args.Contains('--require-virtual-stimulus')) 'Normal mode omits --require-virtual-stimulus'
+Assert-True (-not $norm60Args.Contains('--stimulus-backend')) 'Normal mode omits --stimulus-backend'
+Write-Host '[PASS] 11. Normal mode preserves zero artificial stimulus flags'
+
+Write-Host '[PASS] Test-M2WindowsHostHarness (11/11)'
 exit 0

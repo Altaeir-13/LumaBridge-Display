@@ -182,14 +182,26 @@ void RenderBridgeTerminalHud(
         hud.height,
         static_cast<unsigned long long>(hud.framesDelivered),
         static_cast<unsigned long long>(hud.framesDecoded));
+    char rttText[32]{};
+    if (hud.clockSyncAvailable) {
+        std::snprintf(rttText, sizeof(rttText), "%llu", static_cast<unsigned long long>(hud.clockSyncRttUs));
+    } else {
+        std::snprintf(rttText, sizeof(rttText), "N/A");
+    }
+    char e2eText[32]{};
+    if (hud.e2eAvailable) {
+        std::snprintf(e2eText, sizeof(e2eText), "%llu", static_cast<unsigned long long>(hud.e2eP95Us));
+    } else {
+        std::snprintf(e2eText, sizeof(e2eText), "N/A");
+    }
     std::snprintf(
         line3,
         sizeof(line3),
-        "DROP:%llu  BLANK:%llu  RTT_US:%llu  P95_US:%llu",
+        "DROP:%llu  BLANK:%llu  RTT_US:%s  P95_US:%s",
         static_cast<unsigned long long>(hud.droppedFrames),
         static_cast<unsigned long long>(hud.protectedBlanks),
-        static_cast<unsigned long long>(hud.clockSyncRttUs),
-        static_cast<unsigned long long>(hud.e2eP95Us));
+        rttText,
+        e2eText);
 
     DrawHudString(bgraPixels, width, height, pitchBytes, boxX + 8U, boxY + 8U, line1);
     DrawHudString(bgraPixels, width, height, pitchBytes, boxX + 8U, boxY + 22U, line2);
@@ -222,6 +234,7 @@ bool DisplayRenderer::Initialize(
     m_width = width;
     m_height = height;
     m_overlayEnabled = overlayEnabled;
+    m_framesPresented = 0ULL;
     m_blanksPresented = 0ULL;
     m_backend = DetectDisplayBackend(std::getenv("WAYLAND_DISPLAY"), std::getenv("DISPLAY"), forceHeadless);
 
@@ -309,7 +322,7 @@ bool DisplayRenderer::PumpEvents(bool& outQuitRequested) {
     return true;
 }
 
-bool DisplayRenderer::PresentFrame(
+bool DisplayRenderer::PresentBgraSurface(
     DecodedRgbaFrame& frame,
     const HudTelemetryOverlay& hud,
     bool& outQuitRequested,
@@ -372,6 +385,20 @@ bool DisplayRenderer::PresentFrame(
     return true;
 }
 
+bool DisplayRenderer::PresentFrame(
+    DecodedRgbaFrame& frame,
+    const HudTelemetryOverlay& hud,
+    bool& outQuitRequested,
+    uint64_t& outPresentUs,
+    std::string& outError)
+{
+    if (!PresentBgraSurface(frame, hud, outQuitRequested, outPresentUs, outError)) {
+        return false;
+    }
+    ++m_framesPresented;
+    return true;
+}
+
 bool DisplayRenderer::PresentProtectedBlank(
     const HudTelemetryOverlay& hud,
     bool& outQuitRequested,
@@ -390,7 +417,7 @@ bool DisplayRenderer::PresentProtectedBlank(
     HudTelemetryOverlay hudCopy = hud;
     hudCopy.blankActive = true;
     uint64_t presUs = 0ULL;
-    return PresentFrame(blank, hudCopy, outQuitRequested, presUs, outError);
+    return PresentBgraSurface(blank, hudCopy, outQuitRequested, presUs, outError);
 }
 
 void DisplayRenderer::Shutdown() noexcept {

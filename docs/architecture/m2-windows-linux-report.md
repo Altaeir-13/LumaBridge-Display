@@ -1,8 +1,7 @@
 # Relatório Técnico e de Qualificação `M2` — Primeiro Fluxo Completo `Windows → Linux` (Extensão Real em LAN)
 
-> **Status da Milestone `M2`:** **Implementada e qualificada parcialmente** em loopback GPU real (`NVIDIA NVENC`) + receptor Linux nativo C++20 em CI sintético na branch `feature/m2-windows-linux-lan` (PR `#45` direcionado a `dev`, após integração sequencial dos PRs `#41`, `#43` e `#44` em `dev`; `PR #42` independente). **Não** declarada concluída para hardware físico até execução do roteiro de aceite presencial (`M2_COMPLETE = False`).
+> **Status da Milestone `M2`:** **`M2_FUNCTIONAL_SMOKE=PASS`**, **`M2_SUSTAINED_60S=PASS`** em validação física real `Windows 11 → Arch Linux` via Wi-Fi LAN (`0f8bfc6d198d72d19b1f074b31d579ec64557e6b`, Wayland + VA-API), com endurecimento subsequente de contabilização de quadros, telemetria e automação do harness. **`M2_COMPLETE = False`** até conclusão da campanha física final (Ethernet, X11, recuperação de conexão, `ProtectedBlank` completo, recursos e *rollback* administrativo).
 > **Estado Normativo Preservado:** `ADR-0004` permanece `Accepted`, `ADR-0005` permanece `Proposed`, `LBWP` permanece `Draft / v1.0-rc`, armazenamento seguro nativo permanece **não qualificado**, e auditoria criptográfica externa independente permanece **pendente**.
-> **Gate Físico (`LAN` / `Hyprland` / `VA-API` / `IddCx`):** **`BLOCKED_BY_ENVIRONMENT`** para validação presencial em duas máquinas físicas separadas neste ambiente desktop Windows único (sem máquina Linux física com iGPU Intel/AMD `VA-API` + compositor `Wayland`/`Hyprland` conectada em `LAN` e sem sessão administrativa/test-signing autorizada para instalar o pacote `IddCx`).
 
 ---
 
@@ -17,7 +16,7 @@
 | `measured` | Medição direta em relógio monotônico local ou RTT `ClockSync` real | `encode` (NVENC D3D11), `decode` (MFT / VA-API / FFmpeg), `clock_sync_origin` |
 | `estimated` | Derivação entre pares com compensação de offset via `ClockSyncPing`/`ClockSyncPong` (`clock_sync_samples >= 1`) | `network` (quando há amostra `ClockSync` válida) e `end_to_end` |
 | `synthetic` | Execução explícita de estímulo/gerador sintético (`lumabridge_node` em CI) | `lumabridge_node` com `set_media_origin_synthetic(true)` no runner sintético; no receptor nativo `lumabridge-linux-receiver`, `decode` via `lb_node_receiver_record_timing` permanece `"measured"` (decodificador real FFmpeg/VA-API) |
-| `unavailable` | Estágio ausente no ambiente (`samples: 0`, percentis `0` apenas como sentinela acompanhada de `"origin": "unavailable"`) | `capture` no `--m2-nvenc-loopback-selftest` (sem `IddCx`) e `present` sem swapchain/renderizador físico |
+| `unavailable` | Estágio ausente no ambiente (`samples: 0`, percentis `null` em JSON; nunca `0` medido) | `capture` sem `IddCx` no selftest, `present` em modo `headless`, e `end_to_end` enquanto qualquer um dos 5 estágios estiver ausente |
 
 - **Higiene e entrada protegida do PIN (`windows/host/{main.cpp,M2LanStreamer.cpp}`, `linux/receiver/src/main.cpp`, `core/crates/lumabridge-core/src/bin/lumabridge_node.rs`):**
   - Fluxo interativo padrão no host Windows solicita o PIN no console com eco desabilitado (`GetConsoleMode`/`SetConsoleMode` limpando `ENABLE_ECHO_INPUT` com guarda RAII de restauração), suportando alternativamente `--lan-pin-stdin` (Windows) e `--pin-stdin` (`lumabridge_node`).
@@ -57,13 +56,46 @@
 
 ---
 
-## 3. Evidências Experimentais Observadas
+## 3. Evidências Experimentais Observadas (Físicas vs. CI vs. Inferências)
 
-### 3.1 Loopback Real com Hardware GPU **NVIDIA GeForce RTX 3060 Ti** (`lumabridge-host-ffi-poc.exe --m2-nvenc-loopback-selftest`)
-Executado em ambiente local Windows 11 x64 (`rustc 1.100.0`, MSVC `14.51.36231`, Windows SDK `10.0.28000.0`) após todas as correções:
-- **Saída direta verificada:**
+### 3.1 Evidência Física Confirmada em LAN (`0f8bfc6d`, Wi-Fi 6 `Windows 11 → Arch Linux`, Wayland + VA-API)
+
+Executada sobre a baseline integrada `0f8bfc6d198d72d19b1f074b31d579ec64557e6b` (PR `#48` integrado, 5/5 gates CI pós-merge aprovados), com driver `LumaBridgeIddDriver` (`ROOT\DISPLAY\0000`, `Status=OK`, `CM_PROB_NONE`, transporte GPU `GpuSharedNtHandle`, sem fallback CPU) e receptor Linux nativo com decodificação VA-API em hardware (`CPU fallback: False`, `Decode errors: 0`):
+
+| Métrica | Teste Funcional 15s (`m2-20261202T231241Z-2616`) | Teste Sustentado 60s (`m2-20261202T231942Z-31358`) | Origem / Classificação |
+|---|---|---|---|
+| **Status do Gate** | `M2_FUNCTIONAL_SMOKE=PASS` (`OverallExitOk=True`, `Host ExitCode=0`) | `M2_SUSTAINED_60S=PASS` (`OverallExitOk=True`, `Host ExitCode=0`) | Evidência física |
+| **Capturados / Codificados / Entregues** | `876` / `876` / `876` | `3521` / `3521` / `3521` | Evidência física |
+| **Decodificados (Receptor Linux)** | `846` (divergência `30`) | `3506` (divergência `15`, eficiência `99,574%`) | Evidência física |
+| **FPS NVENC / FPS DXGI** | `58,3938` / `60,0089` | `58,7055` / `60,0007` | Evidência física |
+| **NVENC P95 / Decode P95 / Present P95** | `13557 us` (NVENC P95; Linux P95 não registrado) | `14624 us` / `15540 us` / `4362 us` (`3505` amostras) | Evidência física |
+| **RTT (`ClockSync`) / Amostras** | — | `18076 us` / `60` amostras | Evidência física |
+| **Erros / Drops Core / Drops NVENC / Fallback** | `0` / `0` / `0` / `False` | `0` / `0` / `0` / `False` | Evidência física |
+| **`ProtectedBlank`s** | — | `1` | Evidência física |
+
+> **Nota sobre execução prévia sem estímulo (`m2-20261202T230314Z-17504`):** sem janela ativa gerando apresentações DXGI no monitor virtual estendido, o host conectou por `15 s` com `0` quadros capturados (`OverallExitOk=False`), motivando o modo `-Mode Qualification` com estímulo DXGI obrigatório no harness Windows.
+
+### 3.2 Diagnóstico das Deficiências Comprovadas e Análise de Trade-off de Fila (`M2` Hardening)
+
+| Deficiência Observada | Causa-Raiz Comprovada (Reprodução Determinística) | Correção Implementada |
+|---|---|---|
+| **Divergência `frames_delivered` vs `frames_decoded` (`876→846`, `3521→3506`)** | (1) `push_rx_event` (`node_ffi.rs`) evictava silenciosamente a frente de `VecDeque` (`LB_MAX_RX_BUFFERED_EVENTS=8`) sem contadores, podendo descartar o IDR; (2) `VaapiH264Decoder::DecodePacket` descartava pacotes em `AVERROR(EAGAIN)` sem drenar/reenviar, e `main.cpp` não executava `DrainEndOfStream`; (3) drenagem de `SessionClose` em `node_ffi.rs` não aguardava espaço na fila FFI. | Instrumentação completa via `LbReceiverQueueMetrics` / `ReceiverQueueTelemetry`; política preservadora de cadeia H.264 (evicta GOP antigo apenas antes de keyframe mais novo; caso contrário tail-drop do P-frame + `ForceIdr`); retry de `AVERROR(EAGAIN)` + `ExecuteEndOfStreamDrain` (com `DrainState`, `residualPacketsAfterDrain` e `UnresolvedPendingPackets()`, preservando pendências em falha/resíduos); espera limitada de drenagem em `SessionClose`. |
+| **3506 `frames_decoded` vs 3505 amostras** | `lb_node_receiver_record_timing` usava canal `timing_tx` descartado ao encerrar a tarefa Tokio; amostras pós-`SessionClose` eram perdidas; `present_us=0` era tratado como indisponível; `main.cpp` registrava 1 amostra por pacote, não por quadro. | `RxDecodePresentAccumulator` sincronizado sob o mutex da fila FFI, novo export `lb_node_receiver_record_frame_timing(..., present_measured)` e registro por quadro apresentado. |
+| **Telemetria de latência desonesta** | Estágios `Unavailable` serializavam `0` em vez de `null`; `record_rx_transport_latencies` preenchia `end_to_end` incompleto; `poll_media_event` saturava `delta.max(0)` quando `lanStartQpc` precedia `session` `Instant::now()` (12s de pareamento). | `StagePercentiles` e `clock_sync_rtt_us` usam `Option<u64>` (`null` em JSON quando ausentes); `end_to_end` permanece `unavailable`/`null` sem os 5 estágios; timestamps do host alinhados a `SESSION_CLOCK_BASE_OFFSET_US`; deltas fora de `0..=10s` rejeitados em `network_estimate_rejected_samples` (nunca `RTT/2`). |
+| **Semântica de segurança `ProtectedBlank`** | `ProtectedBlank` não limpava buffers internos do decoder, não diferenciava aceitação de keyframe da produção da primeira imagem válida, nem bloqueava P-frames órfãos até recuperação visual efetiva. | `FlushForProtectedBlank()` descarta buffers internos (`avcodec_flush_buffers`, `DrainState::DiscardedForProtectedBlank`), `ProtectedBlankRecoveryController` distingue `BlankAwaitingKeyframe` de `BlankKeyframeAcceptedAwaitingImage` (sem deadlock quando há buffering e com reset em perda de GOP), e `DrainEndOfStream` permanece bloqueado até produção de imagem pós-blank. |
+
+**Análise de Capacidade da Fila FFI (`LB_MAX_RX_BUFFERED_EVENTS = 8` — mantida sem ampliação arbitrária):**
+- **Capacidade por contagem de eventos:** `LB_MAX_RX_BUFFERED_EVENTS = 8` é um teto estrutural de **8 quadros de vídeo** na fila FFI (correspondente à **duração nominal equivalente a 8 frames a 60 FPS**, i.e., `~133,3 ms` de cadência média nominal, não constituindo limite temporal determinístico de latência ponta a ponta).
+- **Throughput e Memória (estimativa indicativa vs. limite superior):** em taxa média nominal de `15 Mbps` a `60 fps`, um quadro H.264 médio tem ordem de grandeza indicativa de `~31,25 KB` (`~250 KB` para 8 quadros médios na heap Rust). Esses valores médios **não** constituem limite superior garantido de memória: picos de IDR ou quadros de alta complexidade são limitados exclusivamente pelo teto máximo de payload por quadro (`8 ×` limite máximo de quadro).
+- **Backpressure e Preservação H.264:** em vez de ampliar o buffer para mascarar lentidão de decodificação/apresentação, o estouro é contabilizado (`events_dropped_overflow` / `events_dropped_gop_recovery`), preserva quadros de referência (evictando apenas GOPs superados antes de um IDR mais novo ou realizando tail-drop do P-frame ativo) e aciona `MediaFeedback` (`ForceIdr`) para recuperação limpa do próximo GOP.
+
+### 3.3 Loopback Real com Hardware GPU **NVIDIA GeForce RTX 3060 Ti** (`lumabridge-host-ffi-poc.exe --m2-nvenc-loopback-selftest`)
+
+> **Distinção Temporal:** O trecho JSON abaixo registra uma execução física local de **baseline anterior ao endurecimento de telemetria do PR #49** (onde estágios `Unavailable` ainda serializavam `0` e `end_to_end` era preenchido como `"estimated"`). No **HEAD atual do PR #49**, o mesmo autoteste (`--m2-nvenc-loopback-selftest`) foi reexecutado e verificou `encoded=60 rx_delivered=60 decoded=60 idr=2 reconf_bps=8000000 blank=1 leaked_bufs=0`, com `capture`, `network`, `present` e `end_to_end` serializando `p50/p95/p99: null` quando indisponíveis/incompletos e `ffi_queue` reportando `events_produced=61`, `events_consumed=61`, `events_pending_at_shutdown=0`.
+
+- **Saída direta histórica (pré-PR #49):**
   `[M2-NVENC-SELFTEST] PASS encoded=60 rx_delivered=60 decoded=60 idr=2 reconf_bps=8000000 blank=1 enc_avg_us=5231 enc_p95_us=5181 dec_avg_us=3051 leaked_bufs=0`
-- **Telemetria sanitizada exportada pelo receptor (`lb_node_receiver_export_telemetry_json`):**
+- **Telemetria histórica pré-PR #49 (preservada para rastreabilidade):**
 
 ```json
 {
@@ -91,19 +123,21 @@ Executado em ambiente local Windows 11 x64 (`rustc 1.100.0`, MSVC `14.51.36231`,
 
 > **Nota sobre o loopback NVENC:** este autoteste exerce estímulo D3D11 NV12, encoding real NVENC (`60` quadros, `2` IDRs), reconfiguração dinâmica em voo para `8.000.000 bps`, transporte QUIC autenticado com `ProtectedBlank`, decodificação MFT no Windows (`60` quadros), `ClockSync` real (`clock_sync_samples = 2`, `clock_sync_rtt_us = 30819`, `clock_sync_origin = "measured"`) e contagem de vazamento FFI (`leaked_bufs = 0`) na mesma máquina. Como não há monitor virtual `IddCx` montado nem swapchain físico acoplado nesse autoteste, os estágios `capture` e `present` reportam explicitamente `"origin": "unavailable"` (`samples: 0`) em vez de zeros simulados, e `network` / `end_to_end` figuram como `"estimated"`.
 
-### 3.2 Cobertura Automatizada Local & CI Remoto
-- **Rust Workspace (`core/`):** `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `lumabridge-core` (`10` unit + `8` integração `m1_5`), `lumabridge-ffi` (`9` unit, incluindo `ffi_live_host_and_receiver_rejects_missing_denying_or_mismatched_approval`), `lumabridge-protocol`, `lumabridge-security`, `lumabridge-transport`, `cargo deny --locked`, e cross-build Android ARM64 (`cargo ndk -t arm64-v8a -P 29` para `protocol`/`security`/`transport`/`core` e `ffi --features uniffi`) verdes.
-- **FFI PoC Windows (`Invoke-LumaBridgeFfiPocCi.ps1`):** `cbindgen` sem drift, `LumaBridgeFfiCCompat.c` (C11) + `LumaBridgeFfiHarness.cpp` (C++20) em Debug e Release (`12` testes nativos C11/C++20 aprovados), `31` exports verificados em `lumabridge_ffi.dll` e isolamento mantido para `lumabridge-host.exe` padrão.
-- **Receptor Linux C++20 CI (`.github/workflows/ci-m2-linux-receiver.yml`):** build CMake Release com `-Wall -Wextra -Werror`, execução direta do binário unitário `lumabridge-linux-receiver-tests` (incluindo rejeição de `ci_auto_approve_pairing` em arquivos `.conf`) e teste E2E dois processos com **fonte sintética FFmpeg (`testsrc2` `1920×1080 @ 60 fps`, perfil H.264 High zerolatency)** transmitindo **`30` quadros por modalidade (`quic-datagram` e `tcp-tls`)** via `lumabridge_node` para `lumabridge-linux-receiver` sob **`Xvfb` (`1920x1080x24`) com `--allow-sw-fallback --ci-auto-approve-pairing` explícitos**, exigindo os gates mínimos **`frames_decoded >= 20`**, `decode_errors == 0`, `protected_blanks_rendered >= 1`, **`core_telemetry.frames_delivered >= 25`** e `core_telemetry.protected_blanks >= 1`. **Atenção:** esse workflow valida compilação C++20, ABI FFI e fluxo H.264 1080p60 sintético em runner VM sem GPU — **não** constitui qualificação física de hardware `VA-API`.
+### 3.4 Cobertura Automatizada Local & CI Remoto (HEAD Atual do PR #49)
+- **Rust Workspace (`core/`):** `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `lumabridge-core` (`10` unit + `8` integração `m1_5`), `lumabridge-ffi` (`11` unit + `6` `receiver_accounting_and_telemetry_tests` + `9` `receiver_lifecycle_regression_tests`), `lumabridge-protocol`, `lumabridge-security`, `lumabridge-transport`, `cargo deny --locked`, e cross-build Android ARM64 (`cargo ndk -t arm64-v8a -P 29` para `protocol`/`security`/`transport`/`core` e `ffi --features uniffi`) verdes.
+- **FFI PoC Windows (`Invoke-LumaBridgeFfiPocCi.ps1`):** `cbindgen` sem drift, `LumaBridgeFfiCCompat.c` (C11) + `LumaBridgeFfiHarness.cpp` (C++20) em Debug e Release (`12` testes nativos C11/C++20 aprovados), `33` exports verificados em `lumabridge_ffi.dll` e isolamento mantido para `lumabridge-host.exe` padrão.
+- **Receptor Linux C++20 CI (`.github/workflows/ci-m2-linux-receiver.yml`):** build CMake Release com `-Wall -Wextra -Werror`, execução obrigatória e sem skips do binário unitário `lumabridge-linux-receiver-tests --require-all-tests` (`10/10` com fixtures H.264 determinísticas *zerolatency* e *buffered* `-bf 2` geradas via `ffmpeg`, cobrindo `DrainState`, `EAGAIN` no EOF, resíduos pós-drenagem e recuperação pós-`ProtectedBlank`) e **smoke test de integração em renderização por software (`Xvfb`)** com dois processos transmitindo **`30` quadros por modalidade (`quic-datagram` e `tcp-tls`) a `30 fps` de cadência** (`lumabridge_node` → `lumabridge-linux-receiver` sob `Xvfb 1920x1080x24` com `--allow-sw-fallback --ci-auto-approve-pairing`), exigindo **`frames_decoded >= 20`**, `decode_errors == 0`, `decoder_drain_failures == 0`, `decoder_unresolved_pending_packets == 0`, `protected_blanks_rendered >= 1`, **`core_telemetry.frames_delivered >= 25`** e `core_telemetry.protected_blanks >= 1`.
+  - **Distinção de Carga e Registro de Intermitências CI Anteriores:** o smoke E2E a `30 fps` em `Xvfb` reflete exclusivamente o orçamento de CPU do renderizador em software sem GPU (`~16 ms/quadro` de decode SW + Xvfb present), não substituindo a qualificação física `60 fps` em `VA-API` (`M2_SUSTAINED_60S=PASS`) nem os testes determinísticos de pressão de rajada a `60 fps` sobre `LB_MAX_RX_BUFFERED_EVENTS = 8` (`ffi_queue_60fps_burst_pressure_gop_drop_and_idr_recovery`). No histórico do PR #49, o run `47001147352` falhou antes desse ajuste de cadência (`frames_decoded=9` com `60 fps` sobre Xvfb SW), e o run `47002773779` apresentou colisão transitória de porta efêmera (`udp p+1: AddrInUse`) em `fixed_port_second_port_collision_releases_first_socket_quic_and_tcp`, aprovando na reexecução sem alteração de código.
 
 ---
 
-## 4. Limitações de Ambiente e Próxima Execução em Hardware Físico (`BLOCKED_BY_ENVIRONMENT`)
+## 4. Próxima Execução — Campanha Física Final (`M2_COMPLETE = False`)
 
-Os itens abaixo pertencem ao aceite físico final da `M2` e permanecem **`BLOCKED_BY_ENVIRONMENT`** neste ambiente desktop Windows único (sem máquina Linux física Intel/AMD `VA-API` + `Wayland`/`Hyprland` conectada em LAN nem estação Windows 11 dedicada/autorizada para instalar driver `IddCx` em `TestSigning` ou executar `tc netem` administrativo):
+Embora `M2_FUNCTIONAL_SMOKE=PASS` (`15 s`) e `M2_SUSTAINED_60S=PASS` (`60 s`) estejam comprovados em Wi-Fi 6 + Wayland + VA-API, a conclusão integral da `M2` (`M2_COMPLETE=True`) permanece condicionada à execução presencial dos 6 domínios da campanha final descritos em [`docs/setup/m2-windows-linux-lan-guide.md`](../setup/m2-windows-linux-lan-guide.md):
 
-1. **Extensão real de desktop Windows 11 (`IddCx` -> compartilhamento GPU -> `NVENC`) para máquina física Linux via Ethernet e Wi-Fi LAN:** valida janela real no monitor virtual estendido em `1920×1080 @ 60 FPS` por `>= 60 s`, medindo separadamente `p50`/`p95`/`p99`, origens de telemetria (`MeasurementOrigin`), CPU, GPU, RAM e VRAM.
-2. **Qualificação nativa `VA-API` (Intel/AMD iGPU) em compositor `Wayland` (ex.: `Hyprland`) e sessão `X11` sem `--allow-sw-fallback`:** confirma decodificação por hardware real (`VAProfileH264High`) e funcionamento do overlay `F12` (`BRIDGE_TERMINAL`).
-3. **Resiliência LAN com perda/jitter (`tc netem`), `ProtectedBlank`, desconexão e rollback limpo:** confirma recuperação via `RequestForceIdr`, desmontagem limpa sem vazamentos (`leaked_bufs == 0`) e restauração completa de ambos os hosts.
-
-O roteiro reproduzível completo em 12 etapas encontra-se em [`docs/setup/m2-windows-linux-lan-guide.md`](../setup/m2-windows-linux-lan-guide.md).
+1. **Ethernet LAN (`15 s` + `60 s` em `-Mode Qualification`)**
+2. **Sessão `X11` nativa (`60 s`, VA-API sem `--allow-sw-fallback`, overlay `F12`)**
+3. **Recuperação de conexão e resiliência (`tc netem`, queda limpa e abrupta, `ForceIdr`)**
+4. **Proteção de conteúdo (`ProtectedBlank` em sessão ativa, zero reapresentação de conteúdo pré-blank)**
+5. **Utilização de recursos (`CPU`, `RAM`, `VRAM`, handles e `leaked_bufs == 0`)**
+6. **Rollback administrativo completo (`03-Rollback-M2VirtualMonitor.ps1` e remoção verificada de regras temporárias)**

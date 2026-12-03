@@ -1287,6 +1287,7 @@ impl ActiveNodeSession {
         timeout: Duration,
         local_now_us: u64,
     ) -> Result<Option<NodeMediaEvent>, NodeError> {
+        const MAX_PLAUSIBLE_ONE_WAY_NET_US: i128 = 10_000_000;
         match self.conn.recv_media_event(timeout).await? {
             None => Ok(None),
             Some(MediaRxEvent::Frame(f)) => {
@@ -1297,12 +1298,19 @@ impl ActiveNodeSession {
                 } else {
                     MeasurementOrigin::Measured
                 };
-                let network_us = self.clock_sync.smoothed_offset_us().map(|offset_us| {
+                let network_us = if let Some(offset_us) = self.clock_sync.smoothed_offset_us() {
                     let sender_in_rx_clock =
                         i128::from(f.encode_done_ts_us) - i128::from(offset_us);
                     let delta = i128::from(local_now_us) - sender_in_rx_clock;
-                    u64::try_from(delta.max(0)).unwrap_or(u64::MAX)
-                });
+                    if (0..=MAX_PLAUSIBLE_ONE_WAY_NET_US).contains(&delta) {
+                        u64::try_from(delta).ok()
+                    } else {
+                        self.telemetry.record_rx_network_estimate_rejected();
+                        None
+                    }
+                } else {
+                    None
+                };
                 self.telemetry.record_rx_transport_latencies(
                     encode_us,
                     encode_origin,
@@ -1344,6 +1352,35 @@ impl ActiveNodeSession {
                     t1_client_mono_us: t1_us,
                 },
             ))
+            .await?;
+        Ok(())
+    }
+
+    /// Transmit an explicit `ForceIdr` `MediaFeedback` request over `Channel 2` when the
+    /// receiver FFI boundary drops an active-GOP P-frame under backpressure.
+    pub async fn send_force_idr_feedback(
+        &mut self,
+        display_id: u16,
+        last_complete_frame_id: u32,
+        broken_gop_id: Option<u16>,
+    ) -> Result<(), NodeError> {
+        self.telemetry.idr_requests = self.telemetry.idr_requests.saturating_add(1);
+        self.conn
+            .send_feedback_message(&ControlMessage::MediaFeedback(MediaFeedback {
+                session_id: self.grant.session_id,
+                display_id,
+                last_complete_frame_id,
+                last_displayed_frame_id: last_complete_frame_id,
+                broken_gop_id,
+                request_idr: true,
+                decode_p50_us: 0,
+                decode_p95_us: 0,
+                present_p95_us: 0,
+                rx_fps_milli: 0,
+                packet_loss_ppm: 0,
+                jitter_us: 0,
+                suggested_bitrate_bps: 0,
+            }))
             .await?;
         Ok(())
     }
@@ -1521,7 +1558,7 @@ impl ActiveNodeSession {
             }
             ControlMessage::ClockSyncPong(pong) => {
                 if let Some(sample) = self.clock_sync.process_pong(&pong, now_us) {
-                    self.telemetry.last_clock_sync_rtt_us = sample.rtt_us;
+                    self.telemetry.last_clock_sync_rtt_us = Some(sample.rtt_us);
                     self.telemetry.clock_sync_valid_samples = self.clock_sync.valid_samples();
                     return Ok(Some(NodeSignalEvent::ClockSyncUpdated {
                         rtt_us: sample.rtt_us,

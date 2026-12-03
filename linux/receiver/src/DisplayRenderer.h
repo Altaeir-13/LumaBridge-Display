@@ -26,6 +26,8 @@ struct HudTelemetryOverlay {
     uint64_t protectedBlanks{0ULL};
     uint64_t clockSyncRttUs{0ULL};
     uint64_t e2eP95Us{0ULL};
+    bool clockSyncAvailable{false};
+    bool e2eAvailable{false};
     bool blankActive{false};
 };
 
@@ -77,15 +79,24 @@ public:
 
     DisplayBackend Backend() const noexcept { return m_backend; }
     bool IsOverlayEnabled() const noexcept { return m_overlayEnabled; }
+    uint64_t FramesPresented() const noexcept { return m_framesPresented; }
     uint64_t ProtectedBlanksPresented() const noexcept { return m_blanksPresented; }
 
 private:
+    bool PresentBgraSurface(
+        DecodedRgbaFrame& frame,
+        const HudTelemetryOverlay& hud,
+        bool& outQuitRequested,
+        uint64_t& outPresentUs,
+        std::string& outError);
+
     struct Impl;
     Impl* m_impl{nullptr};
     DisplayBackend m_backend{DisplayBackend::Headless};
     bool m_overlayEnabled{false};
     uint32_t m_width{1920U};
     uint32_t m_height{1080U};
+    uint64_t m_framesPresented{0ULL};
     uint64_t m_blanksPresented{0ULL};
 };
 

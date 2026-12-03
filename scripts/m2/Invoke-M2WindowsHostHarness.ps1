@@ -39,8 +39,48 @@ param(
     [string]$CorrelationId = '',
 
     [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
     [ValidateRange(1000, 3600000)]
     [int]$DurationMs = 15000,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateSet('Normal', 'Qualification')]
+    [string]$Mode = 'Normal',
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateSet('15s', '60s', 'Custom')]
+    [string]$QualificationProfile = '15s',
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateRange(0, 7680)]
+    [int]$RequireWidth = 0,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateRange(0, 4320)]
+    [int]$RequireHeight = 0,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateRange(0, 1000000)]
+    [int]$MinFrames = 0,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateRange(0, 1000000)]
+    [int]$MinNvencEncodedFrames = 0,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateRange(1, 120)]
+    [int]$StimulusFps = 60,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [string]$StimulusDisplay = '',
 
     [Parameter(ParameterSetName = 'Run')]
     [ValidateRange(1000000, 100000000)]
@@ -229,6 +269,102 @@ function Assert-M2ArtifactHashes {
     }
 }
 
+function Resolve-M2HostExecutionProfile {
+    param(
+        [ValidateSet('Normal', 'Qualification')][string]$Mode = 'Normal',
+        [ValidateSet('15s', '60s', 'Custom')][string]$QualificationProfile = '15s',
+        [int]$DurationMs = 15000,
+        [bool]$HasExplicitDurationMs = $false,
+        [int]$RequireWidth = 0,
+        [int]$RequireHeight = 0,
+        [int]$MinFrames = 0,
+        [int]$MinNvencEncodedFrames = 0,
+        [int]$StimulusFps = 60,
+        [string]$StimulusDisplay = ''
+    )
+
+    if ($StimulusFps -lt 1 -or $StimulusFps -gt 120) {
+        throw ("StimulusFps ({0}) must be in 1..120." -f $StimulusFps)
+    }
+    if (($RequireWidth -gt 0 -and $RequireHeight -eq 0) -or ($RequireWidth -eq 0 -and $RequireHeight -gt 0)) {
+        throw 'RequireWidth and RequireHeight must both be specified together.'
+    }
+    if ($RequireWidth -gt 0 -and ($RequireWidth -lt 320 -or $RequireWidth -gt 7680 -or $RequireHeight -lt 240 -or $RequireHeight -gt 4320)) {
+        throw ("Resolution {0}x{1} is outside supported bounds (320x240..7680x4320)." -f $RequireWidth, $RequireHeight)
+    }
+
+    if ($Mode -eq 'Qualification') {
+        $resolvedDurationMs = switch ($QualificationProfile) {
+            '15s' {
+                if ($HasExplicitDurationMs -and $DurationMs -ne 15000) {
+                    throw ("QualificationProfile '15s' conflicts with -DurationMs {0}." -f $DurationMs)
+                }
+                15000
+            }
+            '60s' {
+                if ($HasExplicitDurationMs -and $DurationMs -ne 60000) {
+                    throw ("QualificationProfile '60s' conflicts with -DurationMs {0}." -f $DurationMs)
+                }
+                60000
+            }
+            'Custom' {
+                $DurationMs
+            }
+        }
+        if ($resolvedDurationMs -lt 1000 -or $resolvedDurationMs -gt 3600000) {
+            throw ("DurationMs ({0}) must be in 1000..3600000." -f $resolvedDurationMs)
+        }
+        $resolvedW = if ($RequireWidth -gt 0) { $RequireWidth } else { 1920 }
+        $resolvedH = if ($RequireHeight -gt 0) { $RequireHeight } else { 1080 }
+        $minFloor = [int][Math]::Floor(($resolvedDurationMs / 1000.0) * $StimulusFps * 0.8)
+        if ($minFloor -lt 1) {
+            $minFloor = 1
+        }
+        if ($MinFrames -gt 0 -and $MinFrames -lt $minFloor) {
+            throw ("MinFrames ({0}) cannot be lowered below Qualification floor ({1})." -f $MinFrames, $minFloor)
+        }
+        if ($MinNvencEncodedFrames -gt 0 -and $MinNvencEncodedFrames -lt $minFloor) {
+            throw ("MinNvencEncodedFrames ({0}) cannot be lowered below Qualification floor ({1})." -f $MinNvencEncodedFrames, $minFloor)
+        }
+        $resolvedMinFrames = if ($MinFrames -gt 0) { $MinFrames } else { $minFloor }
+        $resolvedMinNvenc = if ($MinNvencEncodedFrames -gt 0) { $MinNvencEncodedFrames } else { $minFloor }
+        return [pscustomobject]@{
+            Mode                    = 'Qualification'
+            QualificationProfile    = $QualificationProfile
+            DurationMs              = $resolvedDurationMs
+            UseVisualStimulus       = $true
+            RequireVirtualStimulus  = $true
+            StimulusBackend         = 'dxgi'
+            StimulusFps             = $StimulusFps
+            StimulusDisplay         = $StimulusDisplay.Trim()
+            RequireWidth            = $resolvedW
+            RequireHeight           = $resolvedH
+            MinFrames               = $resolvedMinFrames
+            MinNvencEncodedFrames   = $resolvedMinNvenc
+            RequireValidTimestamps  = $true
+        }
+    }
+
+    if ($DurationMs -lt 1000 -or $DurationMs -gt 3600000) {
+        throw ("DurationMs ({0}) must be in 1000..3600000." -f $DurationMs)
+    }
+    return [pscustomobject]@{
+        Mode                    = 'Normal'
+        QualificationProfile    = 'None'
+        DurationMs              = $DurationMs
+        UseVisualStimulus       = $false
+        RequireVirtualStimulus  = $false
+        StimulusBackend         = 'none'
+        StimulusFps             = $StimulusFps
+        StimulusDisplay         = ''
+        RequireWidth            = $RequireWidth
+        RequireHeight           = $RequireHeight
+        MinFrames               = $MinFrames
+        MinNvencEncodedFrames   = $MinNvencEncodedFrames
+        RequireValidTimestamps  = $false
+    }
+}
+
 function Build-M2HostArguments {
     param(
         [Parameter(Mandatory = $true)][string]$RemoteIp,
@@ -239,7 +375,17 @@ function Build-M2HostArguments {
         [Parameter(Mandatory = $true)][string]$JsonSummaryPath,
         [string]$PipePath = '\\.\pipe\LumaBridgeFrameIpc_v1',
         [int]$DurationMs = 15000,
-        [int]$NvencBitrateBps = 15000000
+        [int]$NvencBitrateBps = 15000000,
+        [ValidateSet('Normal', 'Qualification')][string]$Mode = 'Normal',
+        [ValidateSet('15s', '60s', 'Custom')][string]$QualificationProfile = '15s',
+        [bool]$HasExplicitDurationMs = $false,
+        [int]$RequireWidth = 0,
+        [int]$RequireHeight = 0,
+        [int]$MinFrames = 0,
+        [int]$MinNvencEncodedFrames = 0,
+        [int]$StimulusFps = 60,
+        [string]$StimulusDisplay = '',
+        [string]$CorrelationId = ''
     )
     $validatedIp = Assert-M2Ipv4Address -IpText $RemoteIp
     $ports = Resolve-M2HostPorts -PairPort $PairPort -OpPort $OpPort
@@ -250,28 +396,81 @@ function Build-M2HostArguments {
     if ([string]::IsNullOrWhiteSpace($JsonSummaryPath)) {
         throw 'JsonSummaryPath cannot be empty.'
     }
-    if ($DurationMs -lt 1000 -or $DurationMs -gt 3600000) {
-        throw ("DurationMs ({0}) must be in 1000..3600000." -f $DurationMs)
-    }
     if ($NvencBitrateBps -lt 1000000 -or $NvencBitrateBps -gt 100000000) {
         throw ("NvencBitrateBps ({0}) must be in 1000000..100000000." -f $NvencBitrateBps)
     }
-    return @(
+    $profile = Resolve-M2HostExecutionProfile `
+        -Mode $Mode `
+        -QualificationProfile $QualificationProfile `
+        -DurationMs $DurationMs `
+        -HasExplicitDurationMs ($HasExplicitDurationMs -or $PSBoundParameters.ContainsKey('DurationMs')) `
+        -RequireWidth $RequireWidth `
+        -RequireHeight $RequireHeight `
+        -MinFrames $MinFrames `
+        -MinNvencEncodedFrames $MinNvencEncodedFrames `
+        -StimulusFps $StimulusFps `
+        -StimulusDisplay $StimulusDisplay
+
+    $argsOut = New-Object System.Collections.Generic.List[string]
+    foreach ($tok in @(
         '--pipe', $PipePath,
         '--transport', 'gpu',
         '--require-gpu-shared',
         '--nvenc',
         '--require-nvenc',
         '--nvenc-bitrate-bps', [string]$NvencBitrateBps,
-        '--duration-ms', [string]$DurationMs,
-        '--duration-counts-connected',
+        '--duration-ms', [string]$profile.DurationMs,
+        '--duration-counts-connected'
+    )) {
+        $argsOut.Add($tok)
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($CorrelationId)) {
+        $argsOut.Add('--run-id')
+        $argsOut.Add($CorrelationId)
+    }
+
+    if ($profile.UseVisualStimulus) {
+        $argsOut.Add('--visual-stimulus')
+        $argsOut.Add('--require-virtual-stimulus')
+        $argsOut.Add('--stimulus-backend')
+        $argsOut.Add($profile.StimulusBackend)
+        $argsOut.Add('--stimulus-fps')
+        $argsOut.Add([string]$profile.StimulusFps)
+        if (-not [string]::IsNullOrWhiteSpace($profile.StimulusDisplay)) {
+            $argsOut.Add('--stimulus-display')
+            $argsOut.Add($profile.StimulusDisplay)
+        }
+    }
+    if ($profile.RequireWidth -gt 0 -and $profile.RequireHeight -gt 0) {
+        $argsOut.Add('--require-width')
+        $argsOut.Add([string]$profile.RequireWidth)
+        $argsOut.Add('--require-height')
+        $argsOut.Add([string]$profile.RequireHeight)
+    }
+    if ($profile.MinFrames -gt 0) {
+        $argsOut.Add('--min-frames')
+        $argsOut.Add([string]$profile.MinFrames)
+    }
+    if ($profile.MinNvencEncodedFrames -gt 0) {
+        $argsOut.Add('--min-nvenc-encoded-frames')
+        $argsOut.Add([string]$profile.MinNvencEncodedFrames)
+    }
+    if ($profile.RequireValidTimestamps) {
+        $argsOut.Add('--require-valid-timestamps')
+    }
+
+    foreach ($tok in @(
         '--json-summary', $JsonSummaryPath,
         '--lan-remote', $validatedIp,
         '--lan-pair-port', [string]$ports.PairPort,
         '--lan-op-port', [string]$ports.OpPort,
         '--lan-transport', $Transport,
         '--lan-peer-id', $pinnedHex
-    )
+    )) {
+        $argsOut.Add($tok)
+    }
+    return $argsOut.ToArray()
 }
 
 function Get-M2DiagnosticSummary {
@@ -381,6 +580,18 @@ if ($MyInvocation.InvocationName -ne '.') {
 
     $utcNow = [System.DateTimeOffset]::UtcNow
     $jsonSummaryPath = Join-Path $ReportDir 'host-summary.json'
+    $hasExplicitDuration = $PSBoundParameters.ContainsKey('DurationMs')
+    $execProfile = Resolve-M2HostExecutionProfile `
+        -Mode $Mode `
+        -QualificationProfile $QualificationProfile `
+        -DurationMs $DurationMs `
+        -HasExplicitDurationMs $hasExplicitDuration `
+        -RequireWidth $RequireWidth `
+        -RequireHeight $RequireHeight `
+        -MinFrames $MinFrames `
+        -MinNvencEncodedFrames $MinNvencEncodedFrames `
+        -StimulusFps $StimulusFps `
+        -StimulusDisplay $StimulusDisplay
 
     $preflight = [ordered]@{
         correlation_id           = $resolvedCorrId
@@ -392,7 +603,15 @@ if ($MyInvocation.InvocationName -ne '.') {
         transport                = $Transport
         peer_device_id           = $pinnedDeviceId
         pipe_path                = $PipePath
-        duration_ms              = $DurationMs
+        mode                     = $execProfile.Mode
+        qualification_profile    = $execProfile.QualificationProfile
+        duration_ms              = $execProfile.DurationMs
+        stimulus_backend         = $execProfile.StimulusBackend
+        stimulus_fps             = $execProfile.StimulusFps
+        require_width            = $execProfile.RequireWidth
+        require_height           = $execProfile.RequireHeight
+        min_frames               = $execProfile.MinFrames
+        min_nvenc_encoded_frames = $execProfile.MinNvencEncodedFrames
         nvenc_bitrate_bps        = $NvencBitrateBps
         json_summary_path        = $jsonSummaryPath
         driver_status            = if ($pnp) { [string]$pnp.Status } else { 'Missing' }
@@ -413,8 +632,10 @@ if ($MyInvocation.InvocationName -ne '.') {
     $preflightPath = Join-Path $ReportDir 'host-preflight.json'
     ($preflight | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $preflightPath -Encoding UTF8
 
-    Write-Host ("[M2-HOST-HARNESS] Corr={0} UTC={1} Unix={2} LocalIP={3} -> Remote={4} Pair={5} Op={6} Transport={7}" -f `
-        $resolvedCorrId, $preflight.utc_iso, $preflight.utc_unix, $preflight.local_ip, $validatedRemoteIp, $resolvedPorts.PairPort, $resolvedPorts.OpPort, $Transport)
+    Write-Host ("[M2-HOST-HARNESS] Corr={0} Mode={1} Profile={2} DurationMs={3} Stimulus={4} Res={5}x{6} MinFrames={7}" -f `
+        $resolvedCorrId, $execProfile.Mode, $execProfile.QualificationProfile, $execProfile.DurationMs, $execProfile.StimulusBackend, $execProfile.RequireWidth, $execProfile.RequireHeight, $execProfile.MinFrames)
+    Write-Host ("[M2-HOST-HARNESS] UTC={0} Unix={1} LocalIP={2} -> Remote={3} Pair={4} Op={5} Transport={6}" -f `
+        $preflight.utc_iso, $preflight.utc_unix, $preflight.local_ip, $validatedRemoteIp, $resolvedPorts.PairPort, $resolvedPorts.OpPort, $Transport)
     Write-Host ("[M2-HOST-HARNESS] Driver={0}/{1} Pipe={2} ARP={3} w32time={4} ArtifactVerified={5}" -f `
         $preflight.driver_status, $preflight.driver_problem, $preflight.ipc_pipe_ready, $preflight.arp_state, $preflight.w32time_status, $preflight.artifact_hashes_verified)
     Write-Host ("[M2-HOST-HARNESS] ReportDir={0}" -f $ReportDir)
@@ -441,8 +662,18 @@ if ($MyInvocation.InvocationName -ne '.') {
         -PeerDeviceIdHex $pinnedDeviceId `
         -JsonSummaryPath $jsonSummaryPath `
         -PipePath $PipePath `
-        -DurationMs $DurationMs `
-        -NvencBitrateBps $NvencBitrateBps
+        -DurationMs $execProfile.DurationMs `
+        -HasExplicitDurationMs $hasExplicitDuration `
+        -NvencBitrateBps $NvencBitrateBps `
+        -Mode $Mode `
+        -QualificationProfile $QualificationProfile `
+        -RequireWidth $RequireWidth `
+        -RequireHeight $RequireHeight `
+        -MinFrames $MinFrames `
+        -MinNvencEncodedFrames $MinNvencEncodedFrames `
+        -StimulusFps $StimulusFps `
+        -StimulusDisplay $StimulusDisplay `
+        -CorrelationId $resolvedCorrId
 
     $prevDiagEnv = $env:LUMABRIDGE_DIAG_LOG_PATH
     $prevCorrEnv = $env:LUMABRIDGE_CORRELATION_ID

@@ -492,6 +492,29 @@ typedef struct LbReceiverMediaEvent {
   uint8_t padding_reserved[7];
 } LbReceiverMediaEvent;
 
+/**
+ * Bounded FFI receiver queue accounting and telemetry availability snapshot.
+ */
+typedef struct LbReceiverQueueMetrics {
+  struct LbAbiHeader abi;
+  uint64_t queue_capacity;
+  uint64_t events_produced;
+  uint64_t video_frames_produced;
+  uint64_t events_consumed;
+  uint64_t video_frames_consumed;
+  uint64_t events_dropped_overflow;
+  uint64_t events_dropped_gop_recovery;
+  uint64_t events_pending_current;
+  uint64_t video_frames_pending_current;
+  uint64_t events_pending_at_shutdown;
+  uint64_t video_frames_pending_at_shutdown;
+  uint64_t queue_high_water_mark;
+  uint64_t idr_requests_from_ffi_overflow;
+  uint8_t clock_sync_available;
+  uint8_t e2e_available;
+  uint8_t reserved0[6];
+} LbReceiverQueueMetrics;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -823,6 +846,18 @@ LbStatus lb_node_receiver_record_timing(struct LbReceiverSessionHandle *rx,
                                         uint64_t present_us);
 
 /**
+ * Record platform decode & display present latency microseconds into receiver telemetry histograms,
+ * explicitly distinguishing measured `0 us` presentation from unavailable presentation (`present_measured == 0`).
+ *
+ * # Safety
+ * `rx` must be a valid [`LbReceiverSessionHandle`].
+ */
+LbStatus lb_node_receiver_record_frame_timing(struct LbReceiverSessionHandle *rx,
+                                              uint64_t decode_us,
+                                              uint64_t present_us,
+                                              uint8_t present_measured);
+
+/**
  * Snapshot sanitized telemetry counters/percentiles from [`LbReceiverSessionHandle`].
  *
  * # Safety
@@ -830,6 +865,15 @@ LbStatus lb_node_receiver_record_timing(struct LbReceiverSessionHandle *rx,
  */
 LbStatus lb_node_receiver_get_telemetry(const struct LbReceiverSessionHandle *rx,
                                         struct LbNodeTelemetry *out_telemetry);
+
+/**
+ * Snapshot bounded FFI receiver queue counters and telemetry availability flags.
+ *
+ * # Safety
+ * `rx` and `out_metrics` must be aligned non-null pointers satisfying `LbAbiHeader`.
+ */
+LbStatus lb_node_receiver_get_queue_metrics(const struct LbReceiverSessionHandle *rx,
+                                            struct LbReceiverQueueMetrics *out_metrics);
 
 /**
  * Export privacy-sanitized JSON telemetry from [`LbReceiverSessionHandle`].

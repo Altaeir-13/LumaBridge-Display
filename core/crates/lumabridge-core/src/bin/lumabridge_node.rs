@@ -878,9 +878,11 @@ async fn run_host(mut args: CliArgs) -> Result<SessionTelemetrySummary, NodeErro
     };
 
     session.set_media_origin_synthetic(args.synthetic_media);
+    let clock_base_offset_us: u64 = 1_000_000;
     let start = Instant::now();
     let mut clock_sync_seq = 1u64;
-    let t1_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(0);
+    let t1_us = clock_base_offset_us
+        .saturating_add(u64::try_from(start.elapsed().as_micros()).unwrap_or(0));
     let _ = session.send_clock_sync_ping(clock_sync_seq, t1_us).await;
     let mut next_clock_ping_at = start + Duration::from_secs(1);
     let interval = Duration::from_micros(1_000_000 / u64::from(args.fps));
@@ -891,7 +893,8 @@ async fn run_host(mut args: CliArgs) -> Result<SessionTelemetrySummary, NodeErro
     for fid in 1..=args.frames {
         if Instant::now() >= next_clock_ping_at {
             clock_sync_seq = clock_sync_seq.saturating_add(1);
-            let t1_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(0);
+            let t1_us = clock_base_offset_us
+                .saturating_add(u64::try_from(start.elapsed().as_micros()).unwrap_or(0));
             let _ = session.send_clock_sync_ping(clock_sync_seq, t1_us).await;
             next_clock_ping_at = Instant::now() + Duration::from_secs(1);
         }
@@ -917,7 +920,9 @@ async fn run_host(mut args: CliArgs) -> Result<SessionTelemetrySummary, NodeErro
         }
         force_idr = false;
 
-        let cap_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(0);
+        let done_us = clock_base_offset_us
+            .saturating_add(u64::try_from(start.elapsed().as_micros()).unwrap_or(0));
+        let cap_us = done_us.saturating_sub(300);
         let outcome = session
             .send_encoded_frame(OutboundVideoFrame {
                 session_id: session.session_id(),
@@ -926,7 +931,7 @@ async fn run_host(mut args: CliArgs) -> Result<SessionTelemetrySummary, NodeErro
                 frame_id: fid,
                 gop_id,
                 capture_ts_us: cap_us,
-                encode_done_ts_us: cap_us.saturating_add(300),
+                encode_done_ts_us: done_us,
                 kind: if is_idr {
                     FrameKind::Keyframe { chain_reset: true }
                 } else {
@@ -941,7 +946,8 @@ async fn run_host(mut args: CliArgs) -> Result<SessionTelemetrySummary, NodeErro
             force_idr = true;
         }
         while let Some(msg) = session.try_recv_feedback().await? {
-            let fb_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(0);
+            let fb_us = clock_base_offset_us
+                .saturating_add(u64::try_from(start.elapsed().as_micros()).unwrap_or(0));
             let _ = session
                 .handle_control_or_feedback(msg, fb_us, now_unix())
                 .await?;
