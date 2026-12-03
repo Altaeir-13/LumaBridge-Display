@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "Config.h"
 #include "DisplayRenderer.h"
+#include "ProtectedBlankRecovery.h"
 #include "VaapiH264Decoder.h"
 #include "lumabridge_ffi.h"
 
@@ -286,12 +287,10 @@ int main(int argc, char** argv) {
     }
 
     bool quitRequested = false;
-    bool protectedBlankActive = false;
-    bool awaitingPostBlankKeyframe = false;
+    ProtectedBlankRecoveryController blankRecovery{};
     uint64_t processedVideoFrames = 0ULL;
     uint64_t packetsReceivedFromFfi = 0ULL;
     uint64_t emptyPayloadDrops = 0ULL;
-    uint64_t framesDroppedPostBlankNonIdr = 0ULL;
     uint64_t framesDiscardedTailAfterMaxFrames = 0ULL;
     uint64_t pendingDecodeUs = 0ULL;
 
@@ -366,7 +365,7 @@ int main(int argc, char** argv) {
         refreshHud(hud);
 
         if (evt.kind == static_cast<uint32_t>(LB_RECEIVER_EVENT_KIND_SESSION_CLOSED)) {
-            if (!protectedBlankActive && !quitRequested) {
+            if (blankRecovery.ShouldDrainOnSessionClose() && !quitRequested) {
                 const auto d0 = std::chrono::steady_clock::now();
                 std::vector<DecodedRgbaFrame> drainedFrames{};
                 std::string drainErr{};
@@ -384,9 +383,8 @@ int main(int argc, char** argv) {
         }
         if (evt.kind == static_cast<uint32_t>(LB_RECEIVER_EVENT_KIND_PROTECTED_BLANK)) {
             decoder.FlushForProtectedBlank();
+            blankRecovery.OnProtectedBlank();
             pendingDecodeUs = 0ULL;
-            protectedBlankActive = true;
-            awaitingPostBlankKeyframe = true;
             std::string presErr{};
             if (!renderer.PresentProtectedBlank(hud, quitRequested, presErr)) {
                 std::fprintf(stderr, "[LB-LINUX-RX] PresentProtectedBlank error: %s\n", presErr.c_str());
@@ -406,31 +404,37 @@ int main(int argc, char** argv) {
             }
             (void)lb_core_release_buffer(&evt.payload);
 
+            const bool isKeyframe = (evt.video_flags & 0x01U) != 0U;
             if (annexb.empty()) {
                 ++emptyPayloadDrops;
-            } else if (awaitingPostBlankKeyframe && (evt.video_flags & 0x01U) == 0U) {
-                ++framesDroppedPostBlankNonIdr;
             } else {
-                const bool isKeyframe = (evt.video_flags & 0x01U) != 0U;
-                const auto d0 = std::chrono::steady_clock::now();
-                std::vector<DecodedRgbaFrame> decodedFrames{};
-                std::string decErr{};
-                const bool decodeOk =
-                    decoder.DecodePacket(annexb.data(), annexb.size(), decodedFrames, decErr);
-                if (!decodeOk) {
-                    std::fprintf(stderr, "[LB-LINUX-RX] Decode warning on frame %u: %s\n", evt.frame_id, decErr.c_str());
-                } else if (awaitingPostBlankKeyframe && isKeyframe) {
-                    awaitingPostBlankKeyframe = false;
-                    protectedBlankActive = false;
-                }
-                const auto d1 = std::chrono::steady_clock::now();
-                const uint64_t decUs = static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(d1 - d0).count());
-                pendingDecodeUs += decUs;
-
-                if (!decodedFrames.empty()) {
-                    presentDecodedFrames(decodedFrames, pendingDecodeUs, hud);
+                const PacketGateAction gateAction =
+                    blankRecovery.EvaluateIncomingPacket(isKeyframe, evt.gop_id);
+                if (gateAction == PacketGateAction::FlushAndDropGopMismatch) {
+                    decoder.FlushForProtectedBlank();
                     pendingDecodeUs = 0ULL;
+                } else if (gateAction == PacketGateAction::SubmitToDecoder) {
+                    const auto d0 = std::chrono::steady_clock::now();
+                    std::vector<DecodedRgbaFrame> decodedFrames{};
+                    std::string decErr{};
+                    const bool decodeOk =
+                        decoder.DecodePacket(annexb.data(), annexb.size(), decodedFrames, decErr);
+                    if (!decodeOk) {
+                        std::fprintf(stderr, "[LB-LINUX-RX] Decode warning on frame %u: %s\n", evt.frame_id, decErr.c_str());
+                    }
+                    if (blankRecovery.OnPacketDecoded(isKeyframe, evt.gop_id, decodeOk, decodedFrames.size())) {
+                        decoder.FlushForProtectedBlank();
+                        pendingDecodeUs = 0ULL;
+                    }
+                    const auto d1 = std::chrono::steady_clock::now();
+                    const uint64_t decUs = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(d1 - d0).count());
+                    pendingDecodeUs += decUs;
+
+                    if (!decodedFrames.empty() && !blankRecovery.IsProtectedBlankActive()) {
+                        presentDecodedFrames(decodedFrames, pendingDecodeUs, hud);
+                        pendingDecodeUs = 0ULL;
+                    }
                 }
             }
 
@@ -450,16 +454,15 @@ int main(int argc, char** argv) {
                     }
                     if (tailEvt.kind == static_cast<uint32_t>(LB_RECEIVER_EVENT_KIND_PROTECTED_BLANK)) {
                         decoder.FlushForProtectedBlank();
+                        blankRecovery.OnProtectedBlank();
                         pendingDecodeUs = 0ULL;
-                        protectedBlankActive = true;
-                        awaitingPostBlankKeyframe = true;
                         refreshHud(hud);
                         std::string presErr{};
                         (void)renderer.PresentProtectedBlank(hud, quitRequested, presErr);
                         break;
                     }
                     if (tailEvt.kind == static_cast<uint32_t>(LB_RECEIVER_EVENT_KIND_SESSION_CLOSED)) {
-                        if (!protectedBlankActive && !quitRequested) {
+                        if (blankRecovery.ShouldDrainOnSessionClose() && !quitRequested) {
                             std::vector<DecodedRgbaFrame> drainedFrames{};
                             std::string drainErr{};
                             if (decoder.DrainEndOfStream(drainedFrames, drainErr) && !drainedFrames.empty()) {
@@ -516,6 +519,8 @@ int main(int argc, char** argv) {
             : 0ULL;
     const uint64_t ffiHighWater = (qmSt == LB_STATUS_OK) ? finalQueueMetrics.queue_high_water_mark : 0ULL;
 
+    const uint64_t unresolvedDecoderPending = finalDec.UnresolvedPendingPackets();
+
     std::string combinedReport = "{\n";
     combinedReport += "  \"display_backend\": \"" + std::string(DisplayBackendName(finalDisp)) + "\",\n";
     combinedReport += "  \"decode_backend\": \"" + finalDec.backendName + "\",\n";
@@ -527,12 +532,21 @@ int main(int argc, char** argv) {
     combinedReport += "  \"frames_presented\": " + std::to_string(finalFramesPresented) + ",\n";
     combinedReport += "  \"decoder_eagain_retries\": " + std::to_string(finalDec.eagainRetries) + ",\n";
     combinedReport += "  \"decoder_send_drops\": " + std::to_string(finalDec.sendDrops) + ",\n";
-    combinedReport += "  \"frames_dropped_post_blank_non_idr\": " + std::to_string(framesDroppedPostBlankNonIdr) + ",\n";
+    combinedReport += "  \"decoder_drain_state\": \"" + std::string(DrainStateName(finalDec.drainState)) + "\",\n";
+    combinedReport += "  \"decoder_drain_completions\": " + std::to_string(finalDec.drainCompletions) + ",\n";
+    combinedReport += "  \"decoder_drain_failures\": " + std::to_string(finalDec.drainFailures) + ",\n";
+    combinedReport += "  \"decoder_residual_packets_after_drain\": " + std::to_string(finalDec.residualPacketsAfterDrain) + ",\n";
+    combinedReport += "  \"decoder_unresolved_pending_packets\": " + std::to_string(unresolvedDecoderPending) + ",\n";
+    combinedReport += "  \"protected_blank_state\": \"" + std::string(ProtectedBlankRecoveryStateName(blankRecovery.State())) + "\",\n";
+    combinedReport += "  \"post_blank_keyframes_accepted\": " + std::to_string(blankRecovery.KeyframesAccepted()) + ",\n";
+    combinedReport += "  \"post_blank_images_recovered\": " + std::to_string(blankRecovery.ImagesRecovered()) + ",\n";
+    combinedReport += "  \"post_blank_gop_mismatch_resets\": " + std::to_string(blankRecovery.GopMismatchResets()) + ",\n";
+    combinedReport += "  \"frames_dropped_post_blank_non_idr\": " + std::to_string(blankRecovery.DroppedNonIdr()) + ",\n";
     combinedReport += "  \"frames_discarded_tail_after_max_frames\": " + std::to_string(framesDiscardedTailAfterMaxFrames) + ",\n";
     combinedReport += "  \"empty_payload_drops\": " + std::to_string(emptyPayloadDrops) + ",\n";
     combinedReport += "  \"decoder_flushes_for_protected_blank\": " + std::to_string(finalDec.flushesForProtectedBlank) + ",\n";
     combinedReport += "  \"decoder_pending_discarded_on_blank\": " + std::to_string(finalDec.pendingDiscardedOnBlank) + ",\n";
-    combinedReport += "  \"frames_pending_in_decoder_at_shutdown\": " + std::to_string(finalDec.inFlightPackets) + ",\n";
+    combinedReport += "  \"frames_pending_in_decoder_at_shutdown\": " + std::to_string(unresolvedDecoderPending) + ",\n";
     combinedReport += "  \"frames_pending_in_ffi_at_shutdown\": " + std::to_string(ffiPendingShutdown) + ",\n";
     combinedReport += "  \"frames_dropped_in_ffi_queue\": " + std::to_string(ffiDroppedTotal) + ",\n";
     combinedReport += "  \"ffi_queue_high_water_mark\": " + std::to_string(ffiHighWater) + ",\n";
@@ -543,10 +557,11 @@ int main(int argc, char** argv) {
     combinedReport += "    \"packets_submitted_to_decoder\": " + std::to_string(finalDec.packetsSubmitted) + ",\n";
     combinedReport += "    \"frames_decoded\": " + std::to_string(finalDec.framesDecoded) + ",\n";
     combinedReport += "    \"frames_presented\": " + std::to_string(finalFramesPresented) + ",\n";
-    combinedReport += "    \"dropped_post_blank_non_idr\": " + std::to_string(framesDroppedPostBlankNonIdr) + ",\n";
+    combinedReport += "    \"dropped_post_blank_non_idr\": " + std::to_string(blankRecovery.DroppedNonIdr()) + ",\n";
     combinedReport += "    \"discarded_tail_after_max_frames\": " + std::to_string(framesDiscardedTailAfterMaxFrames) + ",\n";
     combinedReport += "    \"decoder_pending_discarded_on_blank\": " + std::to_string(finalDec.pendingDiscardedOnBlank) + ",\n";
-    combinedReport += "    \"decoder_pending_at_shutdown\": " + std::to_string(finalDec.inFlightPackets) + ",\n";
+    combinedReport += "    \"decoder_residual_packets_after_drain\": " + std::to_string(finalDec.residualPacketsAfterDrain) + ",\n";
+    combinedReport += "    \"decoder_pending_at_shutdown\": " + std::to_string(unresolvedDecoderPending) + ",\n";
     combinedReport += "    \"ffi_pending_at_shutdown\": " + std::to_string(ffiPendingShutdown) + "\n";
     combinedReport += "  },\n";
     combinedReport += "  \"core_telemetry\": " + coreJson + "\n";

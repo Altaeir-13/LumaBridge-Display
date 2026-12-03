@@ -537,3 +537,122 @@ fn ffi_queue_evicts_superseded_gop_before_newer_keyframe_when_full() {
     assert_eq!(unsafe { lb_node_destroy(host_node) }, LbStatus::Ok);
     assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
 }
+
+#[test]
+fn ffi_queue_60fps_burst_pressure_gop_drop_and_idr_recovery() {
+    let (rx_node, host_node, rx_sess, host_sess) = setup_loopback_pair(LbNodeTransportKind::TcpTls);
+
+    let idr_payload = [0x00u8, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x29];
+    let p_payload = [0x00u8, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x01, 0x02];
+
+    let submit_gop = |gop_id: u16, start_fid: u32, count: u32| {
+        for offset in 0..count {
+            let fid = start_fid + offset;
+            let is_idr = offset == 0;
+            let payload = if is_idr { &idr_payload } else { &p_payload };
+            let meta = LbEncodedFrameMeta {
+                abi: LbAbiHeader::new::<LbEncodedFrameMeta>(),
+                session_id: 1,
+                capture_ts_us: u64::from(fid) * 16_667,
+                encode_done_ts_us: u64::from(fid) * 16_667 + 350,
+                submit_qpc_ticks: u64::from(fid) * 100,
+                codec: LbEncodedCodec::H264AnnexB as u32,
+                flags: u32::from(is_idr),
+                frame_id: fid,
+                display_id: 0,
+                gop_id,
+            };
+            assert_eq!(
+                unsafe {
+                    lb_node_host_submit_h264(
+                        host_sess,
+                        &raw const meta,
+                        payload.as_ptr(),
+                        payload.len(),
+                    )
+                },
+                LbStatus::Ok
+            );
+        }
+    };
+
+    // Burst 1 & 2 at nominal 60 FPS timestamps (30 frames each) while consumer is stalled.
+    submit_gop(1, 1, 30);
+    submit_gop(2, 31, 30);
+    std::thread::sleep(Duration::from_millis(250));
+
+    let mut seen_idr_for_gop = [false; 4];
+    let mut popped = Vec::new();
+    let drain_burst = |popped: &mut Vec<(u16, u32, bool)>, seen_idr: &mut [bool; 4]| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let mut evt = empty_media_event();
+            assert_eq!(
+                unsafe { lb_node_receiver_poll_event(rx_sess, 25, &raw mut evt) },
+                LbStatus::Ok
+            );
+            if evt.kind == LbReceiverEventKind::VideoFrame as u32 {
+                let is_key = (evt.video_flags & 0x01) != 0;
+                if is_key && usize::from(evt.gop_id) < seen_idr.len() {
+                    seen_idr[usize::from(evt.gop_id)] = true;
+                }
+                assert!(
+                    is_key || seen_idr[usize::from(evt.gop_id)],
+                    "orphaned P-frame frame_id={} gop_id={} popped without prior IDR",
+                    evt.frame_id,
+                    evt.gop_id
+                );
+                popped.push((evt.gop_id, evt.frame_id, is_key));
+                let _ = unsafe { lb_core_release_buffer(&raw mut evt.payload) };
+            } else if evt.kind == LbReceiverEventKind::None as u32 {
+                break;
+            }
+        }
+    };
+    drain_burst(&mut popped, &mut seen_idr_for_gop);
+
+    // Recovery GOP 3 (within 8-slot queue capacity) must recover cleanly and deliver all 6 frames.
+    submit_gop(3, 61, 6);
+    std::thread::sleep(Duration::from_millis(120));
+    drain_burst(&mut popped, &mut seen_idr_for_gop);
+
+    let gop3_frames: Vec<u32> = popped
+        .iter()
+        .filter(|(g, _, _)| *g == 3)
+        .map(|(_, f, _)| *f)
+        .collect();
+    assert_eq!(gop3_frames, vec![61, 62, 63, 64, 65, 66]);
+
+    let mut qm = LbReceiverQueueMetrics {
+        abi: LbAbiHeader::new::<LbReceiverQueueMetrics>(),
+        queue_capacity: 0,
+        events_produced: 0,
+        video_frames_produced: 0,
+        events_consumed: 0,
+        video_frames_consumed: 0,
+        events_dropped_overflow: 0,
+        events_dropped_gop_recovery: 0,
+        events_pending_current: 0,
+        video_frames_pending_current: 0,
+        events_pending_at_shutdown: 0,
+        video_frames_pending_at_shutdown: 0,
+        queue_high_water_mark: 0,
+        idr_requests_from_ffi_overflow: 0,
+        clock_sync_available: 0,
+        e2e_available: 0,
+        reserved0: [0; 6],
+    };
+    assert_eq!(
+        unsafe { lb_node_receiver_get_queue_metrics(rx_sess, &raw mut qm) },
+        LbStatus::Ok
+    );
+    assert_eq!(qm.queue_capacity, LB_MAX_RX_BUFFERED_EVENTS as u64);
+    assert_eq!(qm.queue_high_water_mark, LB_MAX_RX_BUFFERED_EVENTS as u64);
+    assert!(qm.events_dropped_overflow > 0);
+    assert!(qm.idr_requests_from_ffi_overflow >= 1);
+
+    assert_eq!(unsafe { lb_node_host_close(host_sess) }, LbStatus::Ok);
+    assert_eq!(unsafe { lb_node_receiver_stop(rx_sess) }, LbStatus::Ok);
+    assert_eq!(unsafe { lb_node_destroy(host_node) }, LbStatus::Ok);
+    assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
+}

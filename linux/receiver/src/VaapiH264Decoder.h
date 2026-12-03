@@ -3,10 +3,28 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace lumabridge::linux_rx {
+
+enum class DrainState : uint8_t {
+    NotAttempted = 0,
+    CompletedClean = 1,
+    CompletedWithResiduals = 2,
+    DiscardedForProtectedBlank = 3,
+    Failed = 4,
+};
+
+const char* DrainStateName(DrainState state) noexcept;
+
+enum class DrainStepStatus : uint8_t {
+    FrameProduced = 0,
+    Eagain = 1,
+    Eof = 2,
+    Error = 3,
+};
 
 struct DecodedRgbaFrame {
     uint32_t width{0U};
@@ -27,7 +45,25 @@ struct DecoderStats {
     uint64_t flushesForProtectedBlank{0ULL};
     uint64_t pendingDiscardedOnBlank{0ULL};
     uint64_t inFlightPackets{0ULL};
+    DrainState drainState{DrainState::NotAttempted};
+    uint64_t drainCompletions{0ULL};
+    uint64_t drainFailures{0ULL};
+    uint64_t residualPacketsAfterDrain{0ULL};
+
+    uint64_t UnresolvedPendingPackets() const noexcept {
+        return inFlightPackets + residualPacketsAfterDrain;
+    }
 };
+
+/// Executes end-of-stream drain accounting without discarding residual or failed packets.
+bool ExecuteEndOfStreamDrain(
+    DecoderStats& stats,
+    uint64_t& submittedSinceFlush,
+    uint64_t& decodedSinceFlush,
+    const std::function<DrainStepStatus()>& sendEof,
+    const std::function<DrainStepStatus()>& receiveFrame,
+    const std::function<void()>& flushCodec,
+    std::string& outError);
 
 /// Real FFmpeg libavcodec H.264 Annex-B decoder prioritizing Intel/AMD VA-API HW decode.
 /// Software fallback is strictly refused unless `allowSwFallback` is explicitly enabled.
@@ -57,7 +93,8 @@ private:
     bool DrainAvailableFrames(
         std::vector<DecodedRgbaFrame>& outFrames,
         bool isEofDrain,
-        std::string& outError);
+        std::string& outError,
+        bool* outReachedEof = nullptr);
 
     struct Impl;
     Impl* m_impl{nullptr};

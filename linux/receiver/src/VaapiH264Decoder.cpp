@@ -51,6 +51,22 @@ struct VaapiH264Decoder::Impl {
     uint64_t decodedSinceFlush{0ULL};
 };
 
+const char* DrainStateName(DrainState state) noexcept {
+    switch (state) {
+    case DrainState::NotAttempted:
+        return "not_attempted";
+    case DrainState::CompletedClean:
+        return "completed_clean";
+    case DrainState::CompletedWithResiduals:
+        return "completed_with_residuals";
+    case DrainState::DiscardedForProtectedBlank:
+        return "discarded_for_protected_blank";
+    case DrainState::Failed:
+        return "failed";
+    }
+    return "unknown";
+}
+
 VaapiH264Decoder::~VaapiH264Decoder() noexcept {
     Shutdown();
 }
@@ -142,8 +158,12 @@ bool VaapiH264Decoder::Initialize(
 bool VaapiH264Decoder::DrainAvailableFrames(
     std::vector<DecodedRgbaFrame>& outFrames,
     bool isEofDrain,
-    std::string& outError)
+    std::string& outError,
+    bool* outReachedEof)
 {
+    if (outReachedEof != nullptr) {
+        *outReachedEof = false;
+    }
     if (m_impl == nullptr || m_impl->codecCtx == nullptr) {
         outError = "decoder uninitialized";
         return false;
@@ -153,7 +173,13 @@ bool VaapiH264Decoder::DrainAvailableFrames(
         av_frame_unref(m_impl->hwFrame);
         av_frame_unref(m_impl->swFrame);
         const int recvRet = avcodec_receive_frame(m_impl->codecCtx, m_impl->hwFrame);
-        if (recvRet == AVERROR(EAGAIN) || recvRet == AVERROR_EOF) {
+        if (recvRet == AVERROR(EAGAIN)) {
+            break;
+        }
+        if (recvRet == AVERROR_EOF) {
+            if (outReachedEof != nullptr) {
+                *outReachedEof = true;
+            }
             break;
         }
         if (recvRet < 0) {
@@ -288,11 +314,12 @@ bool VaapiH264Decoder::DecodePacket(
 
     ++m_stats.packetsSubmitted;
     ++m_impl->submittedSinceFlush;
+    m_stats.drainState = DrainState::NotAttempted;
     m_stats.inFlightPackets = (m_impl->submittedSinceFlush > m_impl->decodedSinceFlush)
                                   ? (m_impl->submittedSinceFlush - m_impl->decodedSinceFlush)
                                   : 0ULL;
 
-    return DrainAvailableFrames(outFrames, false, outError);
+    return DrainAvailableFrames(outFrames, false, outError, nullptr);
 }
 
 void VaapiH264Decoder::FlushForProtectedBlank() noexcept {
@@ -304,6 +331,7 @@ void VaapiH264Decoder::FlushForProtectedBlank() noexcept {
                                  : 0ULL;
     m_stats.pendingDiscardedOnBlank += pending;
     ++m_stats.flushesForProtectedBlank;
+    m_stats.drainState = DrainState::DiscardedForProtectedBlank;
     m_impl->submittedSinceFlush = 0ULL;
     m_impl->decodedSinceFlush = 0ULL;
     m_stats.inFlightPackets = 0ULL;
@@ -312,26 +340,218 @@ void VaapiH264Decoder::FlushForProtectedBlank() noexcept {
     }
 }
 
+bool ExecuteEndOfStreamDrain(
+    DecoderStats& stats,
+    uint64_t& submittedSinceFlush,
+    uint64_t& decodedSinceFlush,
+    const std::function<DrainStepStatus()>& sendEof,
+    const std::function<DrainStepStatus()>& receiveFrame,
+    const std::function<void()>& flushCodec,
+    std::string& outError)
+{
+    auto updateInFlight = [&]() noexcept {
+        stats.inFlightPackets = (submittedSinceFlush > decodedSinceFlush)
+                                    ? (submittedSinceFlush - decodedSinceFlush)
+                                    : 0ULL;
+    };
+    auto failDrain = [&](const std::string& msg) {
+        ++stats.decodeErrors;
+        ++stats.drainFailures;
+        stats.drainState = DrainState::Failed;
+        updateInFlight();
+        outError = msg;
+        return false;
+    };
+
+    constexpr int kMaxSendRetries = 32;
+    bool eofSent = false;
+    for (int attempt = 0; attempt < kMaxSendRetries; ++attempt) {
+        const DrainStepStatus sendSt = sendEof();
+        if (sendSt == DrainStepStatus::Eof || sendSt == DrainStepStatus::FrameProduced) {
+            eofSent = true;
+            break;
+        }
+        if (sendSt == DrainStepStatus::Eagain) {
+            ++stats.eagainRetries;
+            while (true) {
+                const DrainStepStatus rxSt = receiveFrame();
+                if (rxSt == DrainStepStatus::FrameProduced) {
+                    ++stats.framesDecoded;
+                    ++stats.framesDecodedDuringDrain;
+                    ++decodedSinceFlush;
+                    updateInFlight();
+                    continue;
+                }
+                if (rxSt == DrainStepStatus::Eagain || rxSt == DrainStepStatus::Eof) {
+                    break;
+                }
+                return failDrain(
+                    outError.empty() ? "avcodec_receive_frame failed while retrying EOF" : outError);
+            }
+            continue;
+        }
+        return failDrain(
+            outError.empty() ? "avcodec_send_packet(EOF) failed" : outError);
+    }
+
+    if (!eofSent) {
+        return failDrain("avcodec_send_packet(EOF) exceeded EAGAIN retry limit");
+    }
+
+    bool reachedEof = false;
+    while (true) {
+        const DrainStepStatus rxSt = receiveFrame();
+        if (rxSt == DrainStepStatus::FrameProduced) {
+            ++stats.framesDecoded;
+            ++stats.framesDecodedDuringDrain;
+            ++decodedSinceFlush;
+            updateInFlight();
+            continue;
+        }
+        if (rxSt == DrainStepStatus::Eof) {
+            reachedEof = true;
+            break;
+        }
+        if (rxSt == DrainStepStatus::Eagain) {
+            reachedEof = false;
+            break;
+        }
+        return failDrain(
+            outError.empty() ? "avcodec_receive_frame failed during EOF drain" : outError);
+    }
+
+    if (!reachedEof) {
+        return failDrain("EOF drain did not reach AVERROR_EOF");
+    }
+
+    const uint64_t residual = (submittedSinceFlush > decodedSinceFlush)
+                                  ? (submittedSinceFlush - decodedSinceFlush)
+                                  : 0ULL;
+    ++stats.drainCompletions;
+    stats.residualPacketsAfterDrain += residual;
+    stats.drainState = (residual == 0ULL)
+                           ? DrainState::CompletedClean
+                           : DrainState::CompletedWithResiduals;
+    flushCodec();
+    submittedSinceFlush = 0ULL;
+    decodedSinceFlush = 0ULL;
+    stats.inFlightPackets = 0ULL;
+    return true;
+}
+
 bool VaapiH264Decoder::DrainEndOfStream(
     std::vector<DecodedRgbaFrame>& outFrames,
     std::string& outError)
 {
     outFrames.clear();
     if (m_impl == nullptr || m_impl->codecCtx == nullptr) {
-        return true;
-    }
-    const int sendRet = avcodec_send_packet(m_impl->codecCtx, nullptr);
-    if (sendRet < 0 && sendRet != AVERROR_EOF) {
-        ++m_stats.decodeErrors;
-        outError = "avcodec_send_packet(EOF) failed: " + FfmpegErrStr(sendRet);
+        ++m_stats.drainFailures;
+        m_stats.drainState = DrainState::Failed;
+        outError = "decoder uninitialized";
         return false;
     }
-    const bool ok = DrainAvailableFrames(outFrames, true, outError);
-    avcodec_flush_buffers(m_impl->codecCtx);
-    m_impl->submittedSinceFlush = 0ULL;
-    m_impl->decodedSinceFlush = 0ULL;
-    m_stats.inFlightPackets = 0ULL;
-    return ok;
+
+    auto sendEof = [&]() -> DrainStepStatus {
+        const int sendRet = avcodec_send_packet(m_impl->codecCtx, nullptr);
+        if (sendRet == 0 || sendRet == AVERROR_EOF) {
+            return DrainStepStatus::Eof;
+        }
+        if (sendRet == AVERROR(EAGAIN)) {
+            return DrainStepStatus::Eagain;
+        }
+        outError = "avcodec_send_packet(EOF) failed: " + FfmpegErrStr(sendRet);
+        return DrainStepStatus::Error;
+    };
+
+    auto receiveFrame = [&]() -> DrainStepStatus {
+        while (true) {
+            av_frame_unref(m_impl->hwFrame);
+            av_frame_unref(m_impl->swFrame);
+            const int recvRet = avcodec_receive_frame(m_impl->codecCtx, m_impl->hwFrame);
+            if (recvRet == AVERROR(EAGAIN)) {
+                return DrainStepStatus::Eagain;
+            }
+            if (recvRet == AVERROR_EOF) {
+                return DrainStepStatus::Eof;
+            }
+            if (recvRet < 0) {
+                outError = "avcodec_receive_frame failed: " + FfmpegErrStr(recvRet);
+                return DrainStepStatus::Error;
+            }
+
+            AVFrame* srcFrame = m_impl->hwFrame;
+            if (m_impl->hwFrame->format == AV_PIX_FMT_VAAPI) {
+                if (av_hwframe_transfer_data(m_impl->swFrame, m_impl->hwFrame, 0) < 0) {
+                    outError = "av_hwframe_transfer_data failed";
+                    return DrainStepStatus::Error;
+                }
+                srcFrame = m_impl->swFrame;
+            }
+
+            const int w = srcFrame->width;
+            const int h = srcFrame->height;
+            const auto srcFmt = static_cast<AVPixelFormat>(srcFrame->format);
+            if (w <= 0 || h <= 0) {
+                continue;
+            }
+
+            if (m_impl->swsCtx == nullptr ||
+                m_impl->swsWidth != w ||
+                m_impl->swsHeight != h ||
+                m_impl->swsSrcFmt != srcFmt) {
+                if (m_impl->swsCtx != nullptr) {
+                    sws_freeContext(m_impl->swsCtx);
+                }
+                m_impl->swsCtx = sws_getContext(
+                    w,
+                    h,
+                    srcFmt,
+                    w,
+                    h,
+                    AV_PIX_FMT_BGRA,
+                    SWS_FAST_BILINEAR,
+                    nullptr,
+                    nullptr,
+                    nullptr);
+                m_impl->swsWidth = w;
+                m_impl->swsHeight = h;
+                m_impl->swsSrcFmt = srcFmt;
+                if (m_impl->swsCtx == nullptr) {
+                    outError = "sws_getContext BGRA conversion failed";
+                    return DrainStepStatus::Error;
+                }
+            }
+
+            DecodedRgbaFrame out{};
+            out.width = static_cast<uint32_t>(w);
+            out.height = static_cast<uint32_t>(h);
+            out.pitchBytes = static_cast<uint32_t>(w) * 4U;
+            out.bgraPixels.resize(static_cast<size_t>(out.pitchBytes) * static_cast<size_t>(h));
+
+            uint8_t* dstSlice[4] = {out.bgraPixels.data(), nullptr, nullptr, nullptr};
+            int dstStride[4] = {static_cast<int>(out.pitchBytes), 0, 0, 0};
+            if (sws_scale(m_impl->swsCtx, srcFrame->data, srcFrame->linesize, 0, h, dstSlice, dstStride) <= 0) {
+                outError = "sws_scale BGRA conversion produced 0 rows";
+                return DrainStepStatus::Error;
+            }
+
+            outFrames.push_back(std::move(out));
+            return DrainStepStatus::FrameProduced;
+        }
+    };
+
+    auto flushCodec = [&]() {
+        avcodec_flush_buffers(m_impl->codecCtx);
+    };
+
+    return ExecuteEndOfStreamDrain(
+        m_stats,
+        m_impl->submittedSinceFlush,
+        m_impl->decodedSinceFlush,
+        sendEof,
+        receiveFrame,
+        flushCodec,
+        outError);
 }
 
 void VaapiH264Decoder::Shutdown() noexcept {
