@@ -121,27 +121,6 @@ std::vector<AnnexBAccessUnit> SplitAnnexBAccessUnits(const std::vector<uint8_t>&
     return units;
 }
 
-bool SplitSpsPpsFromIdr(
-    const std::vector<uint8_t>& idrAu,
-    std::vector<uint8_t>& outSpsPpsOnly,
-    std::vector<uint8_t>& outIdrOnly) {
-    outSpsPpsOnly.clear();
-    outIdrOnly.clear();
-    size_t off = 0U;
-    size_t len = 0U;
-    size_t pos = 0U;
-    while (FindStartCode(idrAu, pos, off, len)) {
-        const size_t body = off + len;
-        if (body < idrAu.size() && (idrAu[body] & 0x1FU) == 5U) {
-            outSpsPpsOnly.assign(idrAu.begin(), idrAu.begin() + static_cast<std::ptrdiff_t>(off));
-            outIdrOnly.assign(idrAu.begin() + static_cast<std::ptrdiff_t>(off), idrAu.end());
-            return !outSpsPpsOnly.empty() && !outIdrOnly.empty();
-        }
-        pos = body;
-    }
-    return false;
-}
-
 bool LoadFileBytes(const std::string& path, std::vector<uint8_t>& outBytes) {
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
@@ -446,7 +425,7 @@ TestOutcomeDetail TestRealH264DecodeAndCleanEofDrain(
 }
 
 TestOutcomeDetail TestF17DrainAccountingEagainResidualsAndFailures(
-    const std::vector<AnnexBAccessUnit>& zerolatencyUnits,
+    const std::vector<AnnexBAccessUnit>& bufferedUnits,
     const std::string& skipReason) {
     // (a) EAGAIN on EOF send -> drains buffered frames -> retries EOF -> CompletedClean
     {
@@ -595,31 +574,63 @@ TestOutcomeDetail TestF17DrainAccountingEagainResidualsAndFailures(
         LB_CHECK(uninit.GetStats().drainFailures == 1ULL);
     }
 
-    // (f) Real FFmpeg residual packet (SPS+PPS-only packet with no frame) preserved before reset
-    if (zerolatencyUnits.empty()) {
+    // (f) Residual packets after EOF drain are preserved before reset (CompletedWithResiduals)
+    {
+        DecoderStats stats{};
+        stats.packetsSubmitted = 3ULL;
+        stats.framesDecoded = 1ULL;
+        stats.inFlightPackets = 2ULL;
+        uint64_t submitted = 3ULL;
+        uint64_t decoded = 1ULL;
+        int rxCalls = 0;
+        bool flushed = false;
+        std::string err{};
+
+        const bool ok = ExecuteEndOfStreamDrain(
+            stats,
+            submitted,
+            decoded,
+            [&]() -> DrainStepStatus { return DrainStepStatus::Eof; },
+            [&]() -> DrainStepStatus {
+                ++rxCalls;
+                return (rxCalls == 1) ? DrainStepStatus::FrameProduced : DrainStepStatus::Eof;
+            },
+            [&]() { flushed = true; },
+            err);
+
+        LB_CHECK(ok);
+        LB_CHECK(flushed);
+        LB_CHECK(stats.drainState == DrainState::CompletedWithResiduals);
+        LB_CHECK(stats.drainCompletions == 1ULL);
+        LB_CHECK(stats.framesDecoded == 2ULL);
+        LB_CHECK(stats.framesDecodedDuringDrain == 1ULL);
+        LB_CHECK(stats.residualPacketsAfterDrain == 1ULL);
+        LB_CHECK(stats.inFlightPackets == 0ULL);
+        LB_CHECK(stats.UnresolvedPendingPackets() == 1ULL);
+    }
+
+    // (g) Real FFmpeg buffered packet (inFlightPackets == 1) drained cleanly on EOF
+    if (bufferedUnits.empty()) {
         return {TestOutcome::Skip, skipReason};
     }
-    std::vector<uint8_t> spsPpsOnly{};
-    std::vector<uint8_t> idrOnly{};
-    LB_CHECK(SplitSpsPpsFromIdr(zerolatencyUnits[0].bytes, spsPpsOnly, idrOnly));
-
     VaapiH264Decoder dec{};
     std::string err{};
     LB_CHECK(dec.Initialize(true, "", err));
     std::vector<DecodedRgbaFrame> out{};
-    LB_CHECK(dec.DecodePacket(spsPpsOnly.data(), spsPpsOnly.size(), out, err));
+    LB_CHECK(dec.DecodePacket(bufferedUnits[0].bytes.data(), bufferedUnits[0].bytes.size(), out, err));
     LB_CHECK(out.empty());
     LB_CHECK(dec.GetStats().inFlightPackets == 1ULL);
 
     std::vector<DecodedRgbaFrame> drained{};
     LB_CHECK(dec.DrainEndOfStream(drained, err));
-    LB_CHECK(drained.empty());
+    LB_CHECK(drained.size() == 1U);
     const DecoderStats st = dec.GetStats();
-    LB_CHECK(st.drainState == DrainState::CompletedWithResiduals);
+    LB_CHECK(st.drainState == DrainState::CompletedClean);
     LB_CHECK(st.drainCompletions == 1ULL);
-    LB_CHECK(st.residualPacketsAfterDrain == 1ULL);
+    LB_CHECK(st.framesDecodedDuringDrain == 1ULL);
+    LB_CHECK(st.residualPacketsAfterDrain == 0ULL);
     LB_CHECK(st.inFlightPackets == 0ULL);
-    LB_CHECK(st.UnresolvedPendingPackets() == 1ULL);
+    LB_CHECK(st.UnresolvedPendingPackets() == 0ULL);
     dec.Shutdown();
     return {TestOutcome::Pass, {}};
 }
@@ -677,101 +688,71 @@ TestOutcomeDetail TestF19ProtectedBlankFlushAndPixelRecoveryZerolatency(
 }
 
 TestOutcomeDetail TestF19ProtectedBlankKeyframeWithoutImmediateFrame(
-    const std::vector<AnnexBAccessUnit>& zerolatencyUnits,
     const std::vector<AnnexBAccessUnit>& bufferedUnits,
     const std::string& skipReason) {
-    if (zerolatencyUnits.size() < 12U || bufferedUnits.size() < 18U) {
+    if (bufferedUnits.size() < 18U) {
         return {TestOutcome::Skip, skipReason};
     }
 
-    // Part A: Keyframe packet accepted by decoder with 0 immediate frames (SPS+PPS split before IDR)
-    {
-        std::vector<uint8_t> spsPpsOnly{};
-        std::vector<uint8_t> idrOnly{};
-        LB_CHECK(SplitSpsPpsFromIdr(zerolatencyUnits[6].bytes, spsPpsOnly, idrOnly));
+    // Buffered B-frame stream (-bf 2): keyframe accepted buffers before outputting image.
+    VaapiH264Decoder dec{};
+    std::string err{};
+    LB_CHECK(dec.Initialize(true, "", err));
+    ProtectedBlankRecoveryController recovery{};
 
-        VaapiH264Decoder dec{};
-        std::string err{};
-        LB_CHECK(dec.Initialize(true, "", err));
-        ProtectedBlankRecoveryController recovery{};
-
-        // Decode RED frame 0 first
-        std::vector<DecodedRgbaFrame> pre{};
-        LB_CHECK(dec.DecodePacket(zerolatencyUnits[0].bytes.data(), zerolatencyUnits[0].bytes.size(), pre, err));
-        LB_CHECK(!pre.empty() && IsRedFrame(pre[0]));
-
-        dec.FlushForProtectedBlank();
-        recovery.OnProtectedBlank();
-
-        // Submit SPS+PPS keyframe packet -> accepted, 0 frames produced
-        LB_CHECK(recovery.EvaluateIncomingPacket(true, 2U) == PacketGateAction::SubmitToDecoder);
-        std::vector<DecodedRgbaFrame> spsOut{};
-        LB_CHECK(dec.DecodePacket(spsPpsOnly.data(), spsPpsOnly.size(), spsOut, err));
-        LB_CHECK(spsOut.empty());
-        LB_CHECK(!recovery.OnPacketDecoded(true, 2U, true, spsOut.size()));
-        LB_CHECK(recovery.State() == ProtectedBlankRecoveryState::BlankKeyframeAcceptedAwaitingImage);
-        LB_CHECK(recovery.IsProtectedBlankActive());
-        LB_CHECK(recovery.KeyframesAccepted() == 1ULL);
-        LB_CHECK(recovery.ImagesRecovered() == 0ULL);
-        LB_CHECK(!recovery.ShouldDrainOnSessionClose());
-
-        // Same-GOP continuation packet MUST be admitted (no deadlock!)
-        LB_CHECK(recovery.EvaluateIncomingPacket(false, 2U) == PacketGateAction::SubmitToDecoder);
-        std::vector<DecodedRgbaFrame> idrOut{};
-        LB_CHECK(dec.DecodePacket(idrOnly.data(), idrOnly.size(), idrOut, err));
-        LB_CHECK(!idrOut.empty());
-        LB_CHECK(!IsRedFrame(idrOut[0]));
-        LB_CHECK(IsBlueFrame(idrOut[0]));
-        LB_CHECK(!recovery.OnPacketDecoded(false, 2U, true, idrOut.size()));
-        LB_CHECK(recovery.State() == ProtectedBlankRecoveryState::Normal);
-        LB_CHECK(recovery.ImagesRecovered() == 1ULL);
-        dec.Shutdown();
+    // Decode RED GOP1 (indices 0..5)
+    for (size_t i = 0U; i < 6U; ++i) {
+        std::vector<DecodedRgbaFrame> out{};
+        LB_CHECK(dec.DecodePacket(bufferedUnits[i].bytes.data(), bufferedUnits[i].bytes.size(), out, err));
     }
 
-    // Part B: Buffered B-frame stream (-bf 2): keyframe accepted may buffer before outputting image
-    {
-        VaapiH264Decoder dec{};
-        std::string err{};
-        LB_CHECK(dec.Initialize(true, "", err));
-        ProtectedBlankRecoveryController recovery{};
+    dec.FlushForProtectedBlank();
+    recovery.OnProtectedBlank();
+    LB_CHECK(recovery.IsProtectedBlankActive());
+    LB_CHECK(!recovery.ShouldDrainOnSessionClose());
 
-        // Decode RED GOP1 (indices 0..5)
-        for (size_t i = 0U; i < 6U; ++i) {
-            std::vector<DecodedRgbaFrame> out{};
-            LB_CHECK(dec.DecodePacket(bufferedUnits[i].bytes.data(), bufferedUnits[i].bytes.size(), out, err));
+    // Find BLUE GOP2 IDR (index >= 9)
+    size_t blueIdrIdx = 0U;
+    for (size_t i = 9U; i < bufferedUnits.size(); ++i) {
+        if (bufferedUnits[i].isKeyframe) {
+            blueIdrIdx = i;
+            break;
         }
-
-        dec.FlushForProtectedBlank();
-        recovery.OnProtectedBlank();
-
-        // Find BLUE GOP2 IDR (index >= 9)
-        size_t blueIdrIdx = 0U;
-        for (size_t i = 9U; i < bufferedUnits.size(); ++i) {
-            if (bufferedUnits[i].isKeyframe) {
-                blueIdrIdx = i;
-                break;
-            }
-        }
-        LB_CHECK(blueIdrIdx >= 9U);
-
-        bool sawRecoveredImage = false;
-        for (size_t i = blueIdrIdx; i < bufferedUnits.size(); ++i) {
-            const bool isKey = bufferedUnits[i].isKeyframe;
-            LB_CHECK(recovery.EvaluateIncomingPacket(isKey, 2U) == PacketGateAction::SubmitToDecoder);
-            std::vector<DecodedRgbaFrame> out{};
-            LB_CHECK(dec.DecodePacket(bufferedUnits[i].bytes.data(), bufferedUnits[i].bytes.size(), out, err));
-            LB_CHECK(!recovery.OnPacketDecoded(isKey, 2U, true, out.size()));
-            for (const auto& f : out) {
-                LB_CHECK(!IsRedFrame(f));
-                LB_CHECK(IsBlueFrame(f));
-                sawRecoveredImage = true;
-            }
-        }
-        LB_CHECK(sawRecoveredImage);
-        LB_CHECK(recovery.State() == ProtectedBlankRecoveryState::Normal);
-        LB_CHECK(recovery.ImagesRecovered() >= 1ULL);
-        dec.Shutdown();
     }
+    LB_CHECK(blueIdrIdx >= 9U);
+
+    // Submit BLUE IDR: accepted by decoder with 0 immediate frames due to B-frame reordering.
+    LB_CHECK(recovery.EvaluateIncomingPacket(true, 2U) == PacketGateAction::SubmitToDecoder);
+    std::vector<DecodedRgbaFrame> idrOut{};
+    LB_CHECK(dec.DecodePacket(bufferedUnits[blueIdrIdx].bytes.data(), bufferedUnits[blueIdrIdx].bytes.size(), idrOut, err));
+    LB_CHECK(idrOut.empty());
+    LB_CHECK(!recovery.OnPacketDecoded(true, 2U, true, idrOut.size()));
+    LB_CHECK(recovery.State() == ProtectedBlankRecoveryState::BlankKeyframeAcceptedAwaitingImage);
+    LB_CHECK(recovery.IsProtectedBlankActive());
+    LB_CHECK(recovery.KeyframesAccepted() == 1ULL);
+    LB_CHECK(recovery.ImagesRecovered() == 0ULL);
+    LB_CHECK(!recovery.ShouldDrainOnSessionClose());
+
+    // Subsequent same-GOP packets must be admitted without deadlock until first BLUE image emerges.
+    bool sawRecoveredImage = false;
+    for (size_t i = blueIdrIdx + 1U; i < bufferedUnits.size(); ++i) {
+        const bool isKey = bufferedUnits[i].isKeyframe;
+        LB_CHECK(recovery.EvaluateIncomingPacket(isKey, 2U) == PacketGateAction::SubmitToDecoder);
+        std::vector<DecodedRgbaFrame> out{};
+        LB_CHECK(dec.DecodePacket(bufferedUnits[i].bytes.data(), bufferedUnits[i].bytes.size(), out, err));
+        LB_CHECK(!recovery.OnPacketDecoded(isKey, 2U, true, out.size()));
+        for (const auto& f : out) {
+            LB_CHECK(!IsRedFrame(f));
+            LB_CHECK(IsBlueFrame(f));
+            sawRecoveredImage = true;
+        }
+    }
+    LB_CHECK(sawRecoveredImage);
+    LB_CHECK(recovery.State() == ProtectedBlankRecoveryState::Normal);
+    LB_CHECK(!recovery.IsProtectedBlankActive());
+    LB_CHECK(recovery.ImagesRecovered() >= 1ULL);
+    LB_CHECK(recovery.ShouldDrainOnSessionClose());
+    dec.Shutdown();
 
     return {TestOutcome::Pass, {}};
 }
@@ -866,7 +847,6 @@ int main(int argc, char** argv) {
     std::vector<AnnexBAccessUnit> bufferedUnits{};
     std::string bufSkipReason{};
     (void)LoadOrEncodeFixture(bufferedFixturePath, 2, 9, bufferedUnits, bufSkipReason);
-    const std::string combinedSkip = !zlSkipReason.empty() ? zlSkipReason : bufSkipReason;
 
     std::vector<TestResult> results{};
     auto record = [&](const char* name, const TestOutcomeDetail& res) {
@@ -885,9 +865,9 @@ int main(int argc, char** argv) {
     record("hud_rasterizer_and_protected_blank_clear", TestHudRasterizerAndProtectedBlankClear());
     record("decoder_diagnostic_safety_and_sw_fallback", TestDecoderDiagnosticSafetyAndSwFallback());
     record("real_h264_decode_and_clean_eof_drain", TestRealH264DecodeAndCleanEofDrain(zerolatencyUnits, zlSkipReason));
-    record("f17_drain_accounting_eagain_residuals_and_failures", TestF17DrainAccountingEagainResidualsAndFailures(zerolatencyUnits, zlSkipReason));
+    record("f17_drain_accounting_eagain_residuals_and_failures", TestF17DrainAccountingEagainResidualsAndFailures(bufferedUnits, bufSkipReason));
     record("f19_protected_blank_flush_and_pixel_recovery_zerolatency", TestF19ProtectedBlankFlushAndPixelRecoveryZerolatency(zerolatencyUnits, zlSkipReason));
-    record("f19_protected_blank_keyframe_accepted_without_immediate_frame", TestF19ProtectedBlankKeyframeWithoutImmediateFrame(zerolatencyUnits, bufferedUnits, combinedSkip));
+    record("f19_protected_blank_keyframe_accepted_without_immediate_frame", TestF19ProtectedBlankKeyframeWithoutImmediateFrame(bufferedUnits, bufSkipReason));
     record("f19_recovery_gop_loss_second_blank_and_shutdown_gating", TestF19RecoveryGopLossSecondBlankAndShutdownGating());
     record("display_renderer_separates_frames_and_blanks", TestDisplayRendererSeparatesFramesAndBlanks());
 
