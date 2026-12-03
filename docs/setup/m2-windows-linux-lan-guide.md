@@ -96,7 +96,34 @@ O receptor exibe no terminal o endereço de pareamento/sessão, um prefixo abrev
 
 ### 3.2 Iniciar Emissor Host Windows 11 apontando para a LAN
 
-**Modo obrigatório para pareamento LAN real (TTY interativo bilateral — prompt sem eco no console e confirmação `[y/N]`, sem `--lan-pin-stdin`):**
+**Modo de Qualificação Integrado (recomendado — estímulo DXGI obrigatório, resolução explícita, gates mínimos e correlação cruzada):**
+
+```powershell
+# Teste funcional de 15 s (min-frames=720, 1920x1080 @ 60 fps, DXGI VSync):
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/m2/Invoke-M2WindowsHostHarness.ps1 `
+  -RemoteIp 192.168.18.13 -PairPort 42421 -Transport quic-datagram `
+  -Mode Qualification -QualificationProfile 15s `
+  -CorrelationId <CORR_ID> -PeerDeviceId <DEVICE_ID_HEX_64_CHARS> `
+  -ArtifactManifestPath <PATH_TO_ARTIFACT_MANIFEST_JSON>
+
+# Teste sustentado de 60 s (min-frames=2880, 1920x1080 @ 60 fps, DXGI VSync):
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/m2/Invoke-M2WindowsHostHarness.ps1 `
+  -RemoteIp 192.168.18.13 -PairPort 42421 -Transport quic-datagram `
+  -Mode Qualification -QualificationProfile 60s `
+  -CorrelationId <CORR_ID> -PeerDeviceId <DEVICE_ID_HEX_64_CHARS> `
+  -ArtifactManifestPath <PATH_TO_ARTIFACT_MANIFEST_JSON>
+```
+
+**Modo Normal (uso real sem estímulo artificial — captura apenas desktop/janelas reais):**
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/m2/Invoke-M2WindowsHostHarness.ps1 `
+  -RemoteIp 192.168.18.13 -PairPort 42421 -Transport quic-datagram `
+  -Mode Normal -DurationMs 60000 `
+  -CorrelationId <CORR_ID> -PeerDeviceId <DEVICE_ID_HEX_64_CHARS>
+```
+
+**Invocação direta do binário host (TTY interativo bilateral — sem `--lan-pin-stdin`):**
 
 ```powershell
 .\build\win-host\release\lumabridge-host-ffi-poc.exe `
@@ -149,6 +176,19 @@ Execute todas as etapas abaixo em ambiente físico dedicado com ambas as máquin
 10. **Desconexão limpa e abrupta:** valide encerramento gracioso (`Esc` ou `Ctrl+Shift+Q` no receptor / interrupção normal no host) e desconexão abrupta de rede (`ip link set <iface> down` temporário ou cabo desconectado por 5 s), registrando tempo de detecção de timeout/fechamento.
 11. **Recuperação e auditoria de vazamentos:** reconecte a sessão após queda e, ao encerrar, verifique saída `leaked_bufs == 0`, desmontagem do monitor virtual no Windows sem handles órfãos (`nvidia-smi` / Gerenciador de Tarefas) e ausência de processos pendentes.
 12. **Limpeza e *rollback*:** remova `tc qdisc` e `netns` temporários (`sudo ip netns del lb-router 2>/dev/null || true`), apague arquivos temporários de rendezvous (`shred -u ./rdv.txt` ou `Remove-Item`), desative/remova o monitor virtual de teste conforme guia `IddCx` e preserve somente os JSONs/hashes sanitizados de evidência.
+
+### Fase C — Matriz de Aceite Final da Campanha Física (`M2_COMPLETE = False` até 6/6 `PASS`)
+
+Com `M2_FUNCTIONAL_SMOKE=PASS` (`15 s`) e `M2_SUSTAINED_60S=PASS` (`60 s`) já validados em Wi-Fi 6 + Wayland + VA-API, execute e arquive separadamente os 6 domínios abaixo antes de declarar `M2_COMPLETE=True`:
+
+| # | Domínio | Procedimento / Comando | Critério Objetivo de Aceite |
+|---|---|---|---|
+| **1** | **Ethernet LAN** | `Invoke-M2LinuxReceiverHarness.fish` + `Invoke-M2WindowsHostHarness.ps1 -Mode Qualification -QualificationProfile 15s` e `60s` sobre cabo Ethernet dedicado | `OverallExitOk=True`, `frames_decoded >= 720` (`15s`) / `>= 2880` (`60s`), `decode_errors == 0`, `ffi_queue.events_dropped_overflow == 0` (ou recuperado via `ForceIdr`), `clock_sync_samples >= 10` |
+| **2** | **Sessão `X11` Nativa** | Iniciar receptor em sessão `X11` (`DISPLAY` definido, `WAYLAND_DISPLAY` ausente), **sem `--allow-sw-fallback`**, `-Mode Qualification -QualificationProfile 60s`, alternando `F12` (`BRIDGE_TERMINAL`) | `display_backend == "x11"`, `vaapi_active == true`, `frames_presented == frames_decoded`, `decode_errors == 0`, overlay `F12` exibe `RTT_US` e `P95_US` reais (ou `N/A` se indisponível) |
+| **3** | **Recuperação de Conexão** | (a) Encerramento gracioso (`Esc`/`Ctrl+Shift+Q`); (b) queda abrupta (`ip link set <iface> down` por `5 s`); (c) `tc netem delay 6ms 3ms loss 2%` em roteador/namespace L3 intermediário | Timeout detectado no prazo de heartbeat; `ForceIdr` restaura GOP sem artefatos persistentes; reconexão limpa sem processo zumbi ou porta presa |
+| **4** | **Proteção de Conteúdo (`ProtectedBlank`)** | Acionar `ProtectedBlank` em sessão ativa e no encerramento; inspecionar `rx-report.json` e saída visual | `protected_blanks_rendered >= 1`, `decoder_flushes_for_protected_blank >= 1`, tela preta imediata sem quadro residual pré-blank e zero P-frames apresentados antes de novo IDR |
+| **5** | **Utilização de Recursos** | Coletar `ResourceUsage` (`host-summary.json`: `CpuUsagePercent`, `WorkingSetBytes`, `DedicatedVramUsageBytes`, `HandleCountDelta`), `nvidia-smi` e RSS/FDs do processo `lumabridge-linux-receiver` | Sem crescimento monotônico de memória/VRAM/handles em `60 s`; `frames_pending_in_decoder_at_shutdown == 0`, `frames_pending_in_ffi_at_shutdown == 0`, `leaked_bufs == 0` |
+| **6** | **Rollback Administrativo** | Executar `03-Rollback-M2VirtualMonitor.ps1` (Admin) no Windows e confirmar limpeza automática de regras temporárias no `firewalld` Linux | `EnableFrameExtraction=0`, `ScreenCount=1`, snapshot inicial preservado intacto, zero regras residuais no `firewalld` (`--query-rich-rule` = `no`) e artefatos de evidência preservados |
 
 ---
 

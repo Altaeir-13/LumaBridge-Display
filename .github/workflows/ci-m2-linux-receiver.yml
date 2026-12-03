@@ -62,7 +62,7 @@ jobs:
           cmake -S linux/receiver -B "${RUNNER_TEMP}/rx-build" -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build "${RUNNER_TEMP}/rx-build"
           "${RUNNER_TEMP}/rx-build/lumabridge-linux-receiver-tests" | tee "${RUNNER_TEMP}/rx-unit-tests.log"
-          grep -Fq "[PASS] lumabridge-linux-receiver-tests (4/4)" "${RUNNER_TEMP}/rx-unit-tests.log"
+          grep -Fq "[PASS] lumabridge-linux-receiver-tests (7/7)" "${RUNNER_TEMP}/rx-unit-tests.log"
 
       - name: Validate M2 Linux Fish harness (syntax + isolated PTY mock suite)
         shell: bash
@@ -113,10 +113,19 @@ jobs:
           with open(sys.argv[1], 'r', encoding='utf-8') as f:
               data = json.load(f)
           assert data['frames_decoded'] >= 20, f"expected >=20 decoded frames: {data}"
+          assert data['packets_submitted_to_decoder'] >= 20, f"expected >=20 submitted packets: {data}"
+          assert data['frames_presented'] == data['frames_decoded'], f"presented != decoded: {data}"
           assert data['decode_errors'] == 0, f"decode_errors != 0: {data}"
           assert data['protected_blanks_rendered'] >= 1, f"ProtectedBlank not rendered: {data}"
           assert data['core_telemetry']['frames_delivered'] >= 25, f"low delivery: {data}"
           assert data['core_telemetry']['protected_blanks'] >= 1, f"missing blank telemetry: {data}"
+          assert data['core_telemetry']['stages_us']['capture']['origin'] == 'unavailable', f"capture origin: {data}"
+          assert data['core_telemetry']['stages_us']['capture']['p50'] is None, f"capture p50 must be null: {data}"
+          assert data['core_telemetry']['stages_us']['end_to_end']['origin'] == 'unavailable', f"e2e origin: {data}"
+          assert data['core_telemetry']['stages_us']['end_to_end']['p50'] is None, f"e2e p50 must be null: {data}"
+          assert data['core_telemetry']['stages_us']['decode']['samples'] == data['frames_decoded'], f"decode sample mismatch: {data}"
+          assert data['core_telemetry']['ffi_queue']['events_produced'] >= 25, f"low ffi_queue produced: {data}"
+          assert data['core_telemetry']['ffi_queue']['queue_capacity'] == 8, f"unexpected queue_capacity: {data}"
           print("[PASS] Verified Linux Receiver E2E JSON telemetry.")
           PY
           done

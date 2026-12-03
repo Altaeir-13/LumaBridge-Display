@@ -33,6 +33,7 @@ _Static_assert((sizeof(LbHostFeedback) % 8u) == 0u, "LbHostFeedback must be 8-by
 _Static_assert((sizeof(LbReceiverStartConfig) % 8u) == 0u, "LbReceiverStartConfig must be 8-byte aligned");
 _Static_assert((sizeof(LbReceiverEndpoints) % 8u) == 0u, "LbReceiverEndpoints must be 8-byte aligned");
 _Static_assert((sizeof(LbReceiverMediaEvent) % 8u) == 0u, "LbReceiverMediaEvent must be 8-byte aligned");
+_Static_assert((sizeof(LbReceiverQueueMetrics) % 8u) == 0u, "LbReceiverQueueMetrics must be 8-byte aligned");
 _Static_assert(sizeof(LbNodeHandle *) == sizeof(void *), "Opaque LbNodeHandle pointer size check");
 _Static_assert(sizeof(LbHostSessionHandle *) == sizeof(void *), "Opaque LbHostSessionHandle pointer size check");
 _Static_assert(sizeof(LbReceiverSessionHandle *) == sizeof(void *), "Opaque LbReceiverSessionHandle pointer size check");

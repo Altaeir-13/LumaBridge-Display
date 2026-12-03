@@ -46,4 +46,5 @@ include = [
   "LbReceiverEndpoints",
   "LbReceiverEventKind",
   "LbReceiverMediaEvent",
+  "LbReceiverQueueMetrics",
 ]

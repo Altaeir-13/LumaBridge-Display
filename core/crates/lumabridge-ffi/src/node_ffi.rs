@@ -15,7 +15,9 @@ use lumabridge_core::diagnostics::{
 use lumabridge_core::node::{
     LumaBridgeNode, NodeConfig, NodeError, NodeMediaEvent, NodeSignalEvent,
 };
-use lumabridge_core::telemetry::SessionTelemetrySummary;
+use lumabridge_core::telemetry::{
+    MeasurementOrigin, ReceiverQueueTelemetry, RxDecodePresentAccumulator, SessionTelemetrySummary,
+};
 use lumabridge_protocol::control::{
     ActiveDisplayConfig, AuthMode, CaptureMode, CloseReasonCode, CodecCapability, ColorFormat,
     ControlMessage, DisplayMode, DisplayRequest, InputCapabilities, LatencyProfile,
@@ -94,6 +96,29 @@ pub struct LbNodeTelemetry {
     pub e2e_p99_us: u64,
 }
 
+/// Bounded FFI receiver queue accounting and telemetry availability snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct LbReceiverQueueMetrics {
+    pub abi: LbAbiHeader,
+    pub queue_capacity: u64,
+    pub events_produced: u64,
+    pub video_frames_produced: u64,
+    pub events_consumed: u64,
+    pub video_frames_consumed: u64,
+    pub events_dropped_overflow: u64,
+    pub events_dropped_gop_recovery: u64,
+    pub events_pending_current: u64,
+    pub video_frames_pending_current: u64,
+    pub events_pending_at_shutdown: u64,
+    pub video_frames_pending_at_shutdown: u64,
+    pub queue_high_water_mark: u64,
+    pub idr_requests_from_ffi_overflow: u64,
+    pub clock_sync_available: u8,
+    pub e2e_available: u8,
+    pub reserved0: [u8; 6],
+}
+
 /// Opaque native handle owning an isolated Tokio runtime and [`LumaBridgeNode`].
 ///
 /// # Caller Contract
@@ -140,6 +165,7 @@ fn elapsed_ms_u64(since: Instant) -> u64 {
 const MAX_PAIR_ACCEPT_ERRORS: u32 = 16;
 const MAX_OP_ACCEPT_ERRORS: u32 = 16;
 const OPERATIONAL_ACCEPT_DEADLINE_SECS: u64 = 30;
+const SESSION_CLOCK_BASE_OFFSET_US: u64 = 1_000_000;
 
 fn capped_accept_backoff(err_count: u32) -> Duration {
     match err_count {
@@ -453,10 +479,10 @@ pub unsafe extern "C" fn lb_node_run_loopback_selftest(
                     idr_requests: summary.idr_requests,
                     protected_blanks: summary.protected_blanks,
                     unauthorized_input_drops: summary.unauthorized_input_drops,
-                    clock_sync_rtt_us: summary.clock_sync_rtt_us,
-                    e2e_p50_us: summary.end_to_end.p50_us,
-                    e2e_p95_us: summary.end_to_end.p95_us,
-                    e2e_p99_us: summary.end_to_end.p99_us,
+                    clock_sync_rtt_us: summary.clock_sync_rtt_us.unwrap_or(0),
+                    e2e_p50_us: summary.end_to_end.p50_us.unwrap_or(0),
+                    e2e_p95_us: summary.end_to_end.p95_us.unwrap_or(0),
+                    e2e_p99_us: summary.end_to_end.p99_us.unwrap_or(0),
                 };
                 // SAFETY: Validated non-null aligned `out_telemetry` above.
                 unsafe { ptr::write(out_telemetry, raw) };
@@ -815,6 +841,7 @@ struct HostSharedState {
 /// Opaque live streaming host session wrapping SPAKE2 + mTLS `ActiveNodeSession`.
 pub struct LbHostSessionHandle {
     runtime_handle: tokio::runtime::Handle,
+    session_clock_start: Instant,
     cmd_tx: tokio::sync::mpsc::Sender<HostTxCommand>,
     shared: Arc<Mutex<HostSharedState>>,
     driver_join: Option<tokio::task::JoinHandle<()>>,
@@ -836,7 +863,61 @@ struct QueuedRxItem {
 struct ReceiverSharedQueue {
     events: VecDeque<QueuedRxItem>,
     telemetry: Option<SessionTelemetrySummary>,
+    rx_timings: RxDecodePresentAccumulator,
+    counters: ReceiverQueueTelemetry,
+    broken_gop_id: Option<u16>,
+    shutdown_recorded: bool,
     stopped: bool,
+}
+
+impl ReceiverSharedQueue {
+    fn new() -> Self {
+        Self {
+            events: VecDeque::with_capacity(LB_MAX_RX_BUFFERED_EVENTS),
+            telemetry: None,
+            rx_timings: RxDecodePresentAccumulator::new(),
+            counters: ReceiverQueueTelemetry {
+                queue_capacity: LB_MAX_RX_BUFFERED_EVENTS as u64,
+                ..ReceiverQueueTelemetry::default()
+            },
+            broken_gop_id: None,
+            shutdown_recorded: false,
+            stopped: false,
+        }
+    }
+
+    fn queued_video_count(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|e| matches!(e.kind, LbReceiverEventKind::VideoFrame))
+            .count()
+    }
+
+    fn record_shutdown_pending(&mut self) {
+        if !self.shutdown_recorded {
+            self.counters.events_pending_at_shutdown = self.events.len() as u64;
+            self.counters.video_frames_pending_at_shutdown = self.queued_video_count() as u64;
+            self.shutdown_recorded = true;
+        }
+    }
+
+    fn queue_telemetry_snapshot(&self) -> ReceiverQueueTelemetry {
+        let mut q = self.counters;
+        q.events_pending_current = self.events.len() as u64;
+        q.video_frames_pending_current = self.queued_video_count() as u64;
+        if !self.shutdown_recorded {
+            q.events_pending_at_shutdown = q.events_pending_current;
+            q.video_frames_pending_at_shutdown = q.video_frames_pending_current;
+        }
+        q
+    }
+
+    fn merged_summary(&self) -> SessionTelemetrySummary {
+        let mut s = self.telemetry.clone().unwrap_or_default();
+        self.rx_timings.apply_to_summary(&mut s);
+        s.ffi_queue = Some(self.queue_telemetry_snapshot());
+        s
+    }
 }
 
 /// Opaque live receiver session accepting pairing, operational frames, clock sync, and telemetry.
@@ -844,7 +925,6 @@ pub struct LbReceiverSessionHandle {
     runtime_handle: tokio::runtime::Handle,
     endpoints: LbReceiverEndpoints,
     queue: Arc<(Mutex<ReceiverSharedQueue>, Condvar)>,
-    timing_tx: tokio::sync::mpsc::Sender<(u64, u64)>,
     stop_tx: tokio::sync::watch::Sender<bool>,
     driver_join: Option<tokio::task::JoinHandle<()>>,
 }
@@ -858,10 +938,10 @@ fn summary_to_ffi(summary: &SessionTelemetrySummary) -> LbNodeTelemetry {
         idr_requests: summary.idr_requests,
         protected_blanks: summary.protected_blanks,
         unauthorized_input_drops: summary.unauthorized_input_drops,
-        clock_sync_rtt_us: summary.clock_sync_rtt_us,
-        e2e_p50_us: summary.end_to_end.p50_us,
-        e2e_p95_us: summary.end_to_end.p95_us,
-        e2e_p99_us: summary.end_to_end.p99_us,
+        clock_sync_rtt_us: summary.clock_sync_rtt_us.unwrap_or(0),
+        e2e_p50_us: summary.end_to_end.p50_us.unwrap_or(0),
+        e2e_p95_us: summary.end_to_end.p95_us.unwrap_or(0),
+        e2e_p99_us: summary.end_to_end.p99_us.unwrap_or(0),
     }
 }
 
@@ -892,23 +972,116 @@ fn write_fixed_cstr(dst: &mut [u8], src: &str) {
     dst[..copy_len].copy_from_slice(&src.as_bytes()[..copy_len]);
 }
 
-fn push_rx_event(shared: &(Mutex<ReceiverSharedQueue>, Condvar), item: QueuedRxItem) {
+/// Push an event into the bounded FFI receiver queue with H.264 reference-chain preservation.
+///
+/// Control events (`ProtectedBlank`, `SessionClosed`) are never dropped.
+/// When the video queue is at capacity (`LB_MAX_RX_BUFFERED_EVENTS`), incoming keyframes cleanly
+/// evict older queued video frames, whereas incoming P-frames only evict superseded older GOPs
+/// before a newer queued keyframe or otherwise tail-drop and trigger a `ForceIdr` feedback tuple
+/// `(display_id, frame_id, gop_id)`.
+fn push_rx_event(
+    shared: &(Mutex<ReceiverSharedQueue>, Condvar),
+    item: QueuedRxItem,
+    telemetry_snapshot: Option<SessionTelemetrySummary>,
+) -> Option<(u16, u32, u16)> {
     let Ok(mut guard) = shared.0.lock() else {
-        return;
+        return None;
     };
-    if matches!(item.kind, LbReceiverEventKind::VideoFrame)
-        && guard.events.len() >= LB_MAX_RX_BUFFERED_EVENTS
-    {
-        if let Some(pos) = guard
-            .events
-            .iter()
-            .position(|e| matches!(e.kind, LbReceiverEventKind::VideoFrame))
-        {
-            let _ = guard.events.remove(pos);
-        }
+    if let Some(tel) = telemetry_snapshot {
+        guard.telemetry = Some(tel);
     }
-    guard.events.push_back(item);
+    guard.counters.events_produced = guard.counters.events_produced.saturating_add(1);
+    let mut idr_trigger = None;
+
+    if matches!(item.kind, LbReceiverEventKind::VideoFrame) {
+        guard.counters.video_frames_produced =
+            guard.counters.video_frames_produced.saturating_add(1);
+        let is_key = (item.video_flags & 0x01) != 0;
+        if is_key {
+            guard.broken_gop_id = None;
+            if guard.queued_video_count() >= LB_MAX_RX_BUFFERED_EVENTS {
+                // Evict all older queued video frames so no partial GOP precedes the fresh IDR,
+                // while preserving non-video control events (ProtectedBlank, SessionClosed) in order.
+                let mut idx = 0usize;
+                while idx < guard.events.len() {
+                    let is_video = matches!(
+                        guard.events.get(idx).map(|e| e.kind),
+                        Some(LbReceiverEventKind::VideoFrame)
+                    );
+                    if is_video {
+                        let _ = guard.events.remove(idx);
+                        guard.counters.events_dropped_overflow =
+                            guard.counters.events_dropped_overflow.saturating_add(1);
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            guard.events.push_back(item);
+        } else if guard.broken_gop_id == Some(item.gop_id) {
+            guard.counters.events_dropped_gop_recovery =
+                guard.counters.events_dropped_gop_recovery.saturating_add(1);
+        } else if guard.queued_video_count() >= LB_MAX_RX_BUFFERED_EVENTS {
+            if let Some(pos_next_key) = guard
+                .events
+                .iter()
+                .rposition(|e| {
+                    matches!(e.kind, LbReceiverEventKind::VideoFrame) && (e.video_flags & 0x01) != 0
+                })
+                .filter(|&pos| pos > 0)
+            {
+                // Only evict frames strictly preceding a newer queued keyframe.
+                let mut evicted_any = false;
+                let mut steps = pos_next_key;
+                let mut idx = 0usize;
+                while steps > 0 && idx < guard.events.len() {
+                    steps -= 1;
+                    let is_video = matches!(
+                        guard.events.get(idx).map(|e| e.kind),
+                        Some(LbReceiverEventKind::VideoFrame)
+                    );
+                    if is_video {
+                        let _ = guard.events.remove(idx);
+                        guard.counters.events_dropped_overflow =
+                            guard.counters.events_dropped_overflow.saturating_add(1);
+                        evicted_any = true;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if evicted_any && guard.queued_video_count() < LB_MAX_RX_BUFFERED_EVENTS {
+                    guard.events.push_back(item);
+                } else {
+                    guard.counters.events_dropped_overflow =
+                        guard.counters.events_dropped_overflow.saturating_add(1);
+                    guard.broken_gop_id = Some(item.gop_id);
+                    guard.counters.idr_requests_from_ffi_overflow = guard
+                        .counters
+                        .idr_requests_from_ffi_overflow
+                        .saturating_add(1);
+                    idr_trigger = Some((item.display_id, item.frame_id, item.gop_id));
+                }
+            } else {
+                guard.counters.events_dropped_overflow =
+                    guard.counters.events_dropped_overflow.saturating_add(1);
+                guard.broken_gop_id = Some(item.gop_id);
+                guard.counters.idr_requests_from_ffi_overflow = guard
+                    .counters
+                    .idr_requests_from_ffi_overflow
+                    .saturating_add(1);
+                idr_trigger = Some((item.display_id, item.frame_id, item.gop_id));
+            }
+        } else {
+            guard.events.push_back(item);
+        }
+    } else {
+        guard.events.push_back(item);
+    }
+
+    let depth = guard.events.len() as u64;
+    guard.counters.queue_high_water_mark = guard.counters.queue_high_water_mark.max(depth);
     shared.1.notify_all();
+    idr_trigger
 }
 
 fn format_device_id_hex(id: DeviceId) -> String {
@@ -1158,7 +1331,9 @@ pub unsafe extern "C" fn lb_node_host_connect(
                         now_unix_secs,
                     )
                     .await?;
-                let _ = session.send_clock_sync_ping(1, 0).await;
+                let _ = session
+                    .send_clock_sync_ping(1, SESSION_CLOCK_BASE_OFFSET_US)
+                    .await;
                 Ok::<lumabridge_core::node::ActiveNodeSession, NodeError>(session)
             };
             match tokio::time::timeout(timeout_dur, fut).await {
@@ -1202,6 +1377,7 @@ pub unsafe extern "C" fn lb_node_host_connect(
             }
         };
 
+        let session_clock_start = Instant::now();
         let shared = Arc::new(Mutex::new(HostSharedState {
             telemetry: Some(session.telemetry_summary()),
             recommended_bitrate_bps: init_bitrate,
@@ -1212,7 +1388,7 @@ pub unsafe extern "C" fn lb_node_host_connect(
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<HostTxCommand>(32);
 
         let driver_join = wrapper.runtime.spawn(async move {
-            let start = Instant::now();
+            let start = session_clock_start;
             let mut next_ping_at = Instant::now() + Duration::from_secs(1);
             let mut ping_seq = 2u64;
             let mut tick = tokio::time::interval(Duration::from_millis(8));
@@ -1272,7 +1448,9 @@ pub unsafe extern "C" fn lb_node_host_connect(
                     }
                     _ = tick.tick() => {
                         let now_u = now_unix_secs();
-                        let now_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(0);
+                        let now_us = SESSION_CLOCK_BASE_OFFSET_US.saturating_add(
+                            u64::try_from(start.elapsed().as_micros()).unwrap_or(0),
+                        );
                         if Instant::now() >= next_ping_at {
                             let _ = session.send_clock_sync_ping(ping_seq, now_us).await;
                             ping_seq = ping_seq.saturating_add(1);
@@ -1325,6 +1503,7 @@ pub unsafe extern "C" fn lb_node_host_connect(
 
         let handle = Box::new(LbHostSessionHandle {
             runtime_handle: wrapper.runtime.handle().clone(),
+            session_clock_start,
             cmd_tx,
             shared,
             driver_join: Some(driver_join),
@@ -1369,6 +1548,15 @@ pub unsafe extern "C" fn lb_node_host_submit_h264(
         {
             return LbStatus::InvalidArgument;
         }
+        // SAFETY: Validated aligned `host`.
+        let wrapper = unsafe { &*host };
+        let encode_dur_us = raw_meta
+            .encode_done_ts_us
+            .saturating_sub(raw_meta.capture_ts_us);
+        let aligned_done_us = SESSION_CLOCK_BASE_OFFSET_US.saturating_add(
+            u64::try_from(wrapper.session_clock_start.elapsed().as_micros()).unwrap_or(0),
+        );
+        let aligned_capture_us = aligned_done_us.saturating_sub(encode_dur_us);
         // SAFETY: Validated non-null readable slice `[data; data_len]`.
         let payload = unsafe { slice::from_raw_parts(data, data_len) }.to_vec();
         let is_key = (raw_meta.flags & 0x01) != 0;
@@ -1379,8 +1567,8 @@ pub unsafe extern "C" fn lb_node_host_submit_h264(
             codec_id: CodecId::H264,
             frame_id: raw_meta.frame_id,
             gop_id: raw_meta.gop_id,
-            capture_ts_us: raw_meta.capture_ts_us,
-            encode_done_ts_us: raw_meta.encode_done_ts_us,
+            capture_ts_us: aligned_capture_us,
+            encode_done_ts_us: aligned_done_us,
             kind: if is_key {
                 FrameKind::Keyframe { chain_reset: true }
             } else {
@@ -1390,9 +1578,6 @@ pub unsafe extern "C" fn lb_node_host_submit_h264(
             mirror_source,
             payload,
         };
-
-        // SAFETY: Validated aligned `host`.
-        let wrapper = unsafe { &*host };
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         if wrapper
             .cmd_tx
@@ -1676,17 +1861,9 @@ pub unsafe extern "C" fn lb_node_receiver_start(
         write_fixed_cstr(&mut endpoints.device_id_hex, &dev_hex);
         write_fixed_cstr(&mut endpoints.pin_ascii, pin_str);
 
-        let queue = Arc::new((
-            Mutex::new(ReceiverSharedQueue {
-                events: VecDeque::with_capacity(LB_MAX_RX_BUFFERED_EVENTS),
-                telemetry: None,
-                stopped: false,
-            }),
-            Condvar::new(),
-        ));
+        let queue = Arc::new((Mutex::new(ReceiverSharedQueue::new()), Condvar::new()));
         let queue_bg = Arc::clone(&queue);
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-        let (timing_tx, mut timing_rx) = tokio::sync::mpsc::channel::<(u64, u64)>(128);
         let node_ref = Arc::clone(&wrapper.node);
         let enable_mdns = cfg.enable_mdns != 0;
         let display_w = cfg.width;
@@ -2117,6 +2294,7 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                             payload: Vec::new(),
                             force_idr_requested: false,
                         },
+                        None,
                     );
                     if let Ok(mut g) = queue_bg.0.lock() {
                         g.stopped = true;
@@ -2164,6 +2342,7 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                             payload: Vec::new(),
                             force_idr_requested: false,
                         },
+                        None,
                     );
                     if let Ok(mut g) = queue_bg.0.lock() {
                         g.stopped = true;
@@ -2176,59 +2355,69 @@ pub unsafe extern "C" fn lb_node_receiver_start(
             let start = Instant::now();
             let mut rx_ping_seq = 1u64;
             let mut next_rx_ping_at = Instant::now();
-            let push_media_event = |ev: NodeMediaEvent, session_id: u64, now_us: u64| match ev {
-                NodeMediaEvent::Frame(f) => {
-                    let mut vflags = 0u32;
-                    if f.flags.contains(VideoFlags::KEYFRAME) {
-                        vflags |= 0x01;
+            let push_media_event = |ev: NodeMediaEvent,
+                                    session_id: u64,
+                                    now_us: u64,
+                                    tel: SessionTelemetrySummary|
+             -> Option<(u16, u32, u16)> {
+                match ev {
+                    NodeMediaEvent::Frame(f) => {
+                        let mut vflags = 0u32;
+                        if f.flags.contains(VideoFlags::KEYFRAME) {
+                            vflags |= 0x01;
+                        }
+                        if f.flags.contains(VideoFlags::MIRROR_SOURCE) {
+                            vflags |= 0x04;
+                        }
+                        push_rx_event(
+                            &queue_bg,
+                            QueuedRxItem {
+                                kind: LbReceiverEventKind::VideoFrame,
+                                display_id: f.display_id,
+                                gop_id: f.gop_id,
+                                frame_id: f.frame_id,
+                                video_flags: vflags,
+                                capture_ts_us: f.capture_ts_us,
+                                encode_done_ts_us: f.encode_done_ts_us,
+                                session_id: f.session_id,
+                                payload: f.payload,
+                                force_idr_requested: false,
+                            },
+                            Some(tel),
+                        )
                     }
-                    if f.flags.contains(VideoFlags::MIRROR_SOURCE) {
-                        vflags |= 0x04;
+                    NodeMediaEvent::ProtectedBlank(b) => {
+                        push_rx_event(
+                            &queue_bg,
+                            QueuedRxItem {
+                                kind: LbReceiverEventKind::ProtectedBlank,
+                                display_id: b.display_id,
+                                gop_id: 0,
+                                frame_id: b.frame_id,
+                                video_flags: VideoFlags::PROTECTED_BLANK.raw().into(),
+                                capture_ts_us: now_us,
+                                encode_done_ts_us: now_us,
+                                session_id,
+                                payload: Vec::new(),
+                                force_idr_requested: false,
+                            },
+                            Some(tel),
+                        );
+                        None
                     }
-                    push_rx_event(
-                        &queue_bg,
-                        QueuedRxItem {
-                            kind: LbReceiverEventKind::VideoFrame,
-                            display_id: f.display_id,
-                            gop_id: f.gop_id,
-                            frame_id: f.frame_id,
-                            video_flags: vflags,
-                            capture_ts_us: f.capture_ts_us,
-                            encode_done_ts_us: f.encode_done_ts_us,
-                            session_id: f.session_id,
-                            payload: f.payload,
-                            force_idr_requested: false,
-                        },
-                    );
+                    NodeMediaEvent::ForceIdrRequested(_)
+                    | NodeMediaEvent::DroppedDependentFrames(_)
+                    | NodeMediaEvent::SessionRenewalRequired => {
+                        if let Ok(mut g) = queue_bg.0.lock() {
+                            g.telemetry = Some(tel);
+                        }
+                        None
+                    }
                 }
-                NodeMediaEvent::ProtectedBlank(b) => {
-                    push_rx_event(
-                        &queue_bg,
-                        QueuedRxItem {
-                            kind: LbReceiverEventKind::ProtectedBlank,
-                            display_id: b.display_id,
-                            gop_id: 0,
-                            frame_id: b.frame_id,
-                            video_flags: VideoFlags::PROTECTED_BLANK.raw().into(),
-                            capture_ts_us: now_us,
-                            encode_done_ts_us: now_us,
-                            session_id,
-                            payload: Vec::new(),
-                            force_idr_requested: false,
-                        },
-                    );
-                }
-                NodeMediaEvent::ForceIdrRequested(_)
-                | NodeMediaEvent::DroppedDependentFrames(_)
-                | NodeMediaEvent::SessionRenewalRequired => {}
             };
             loop {
                 if *stop_rx.borrow() {
                     break;
-                }
-                while let Ok((dec_us, pres_us)) = timing_rx.try_recv() {
-                    session
-                        .record_decode_present_latency(dec_us, (pres_us > 0).then_some(pres_us));
                 }
                 let now_u = now_unix_secs();
                 let now_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(0);
@@ -2240,6 +2429,7 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                 match session.try_recv_control().await {
                     Ok(Some(ControlMessage::SessionClose(_)))
                     | Err(NodeError::Transport(TransportError::ConnectionClosed(_))) => {
+                        let drain_deadline = Instant::now() + Duration::from_millis(250);
                         for _ in 0..16 {
                             let drain_us =
                                 u64::try_from(start.elapsed().as_micros()).unwrap_or(0);
@@ -2248,16 +2438,26 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                                 .await
                             {
                                 Ok(Some(ev)) => {
-                                    if let Ok(mut g) = queue_bg.0.lock() {
-                                        g.telemetry = Some(session.telemetry_summary());
+                                    if matches!(ev, NodeMediaEvent::Frame(_)) {
+                                        while Instant::now() < drain_deadline {
+                                            let full = queue_bg.0.lock().is_ok_and(|g| {
+                                                g.queued_video_count() >= LB_MAX_RX_BUFFERED_EVENTS
+                                            });
+                                            if !full || *stop_rx.borrow() {
+                                                break;
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(5)).await;
+                                        }
                                     }
-                                    push_media_event(ev, session.session_id(), drain_us);
+                                    let _ = push_media_event(
+                                        ev,
+                                        session.session_id(),
+                                        drain_us,
+                                        session.telemetry_summary(),
+                                    );
                                 }
                                 Ok(None) | Err(_) => break,
                             }
-                        }
-                        if let Ok(mut g) = queue_bg.0.lock() {
-                            g.telemetry = Some(session.telemetry_summary());
                         }
                         push_rx_event(
                             &queue_bg,
@@ -2273,6 +2473,7 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                                 payload: Vec::new(),
                                 force_idr_requested: false,
                             },
+                            Some(session.telemetry_summary()),
                         );
                         break;
                     }
@@ -2292,10 +2493,16 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                     .await
                 {
                     Ok(Some(ev)) => {
-                        if let Ok(mut g) = queue_bg.0.lock() {
-                            g.telemetry = Some(session.telemetry_summary());
+                        if let Some((disp_id, fid, gid)) = push_media_event(
+                            ev,
+                            session.session_id(),
+                            now_us,
+                            session.telemetry_summary(),
+                        ) {
+                            let _ = session
+                                .send_force_idr_feedback(disp_id, fid.saturating_sub(1), Some(gid))
+                                .await;
                         }
-                        push_media_event(ev, session.session_id(), now_us);
                     }
                     Ok(None) => {}
                     Err(NodeError::Transport(TransportError::ConnectionClosed(_))) => {
@@ -2313,6 +2520,7 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                                 payload: Vec::new(),
                                 force_idr_requested: false,
                             },
+                            Some(session.telemetry_summary()),
                         );
                         break;
                     }
@@ -2321,9 +2529,6 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                 if let Ok(mut g) = queue_bg.0.lock() {
                     g.telemetry = Some(session.telemetry_summary());
                 }
-            }
-            while let Ok((dec_us, pres_us)) = timing_rx.try_recv() {
-                session.record_decode_present_latency(dec_us, (pres_us > 0).then_some(pres_us));
             }
             if let Ok(mut g) = queue_bg.0.lock() {
                 g.telemetry = Some(session.telemetry_summary());
@@ -2340,7 +2545,6 @@ pub unsafe extern "C" fn lb_node_receiver_start(
             runtime_handle: wrapper.runtime.handle().clone(),
             endpoints,
             queue,
-            timing_tx,
             stop_tx,
             driver_join: Some(driver_join),
         });
@@ -2417,6 +2621,14 @@ pub unsafe extern "C" fn lb_node_receiver_poll_event(
         }
 
         let item_opt = guard.events.pop_front();
+        if let Some(ref item) = item_opt {
+            guard.counters.events_consumed = guard.counters.events_consumed.saturating_add(1);
+            if matches!(item.kind, LbReceiverEventKind::VideoFrame) {
+                guard.counters.video_frames_consumed =
+                    guard.counters.video_frames_consumed.saturating_add(1);
+            }
+            wrapper.queue.1.notify_all();
+        }
         drop(guard);
 
         let evt = if let Some(item) = item_opt {
@@ -2483,13 +2695,35 @@ pub unsafe extern "C" fn lb_node_receiver_record_timing(
     decode_us: u64,
     present_us: u64,
 ) -> LbStatus {
+    // SAFETY: Caller guarantees valid `rx`.
+    unsafe {
+        lb_node_receiver_record_frame_timing(rx, decode_us, present_us, u8::from(present_us > 0))
+    }
+}
+
+/// Record platform decode & display present latency microseconds into receiver telemetry histograms,
+/// explicitly distinguishing measured `0 us` presentation from unavailable presentation (`present_measured == 0`).
+///
+/// # Safety
+/// `rx` must be a valid [`LbReceiverSessionHandle`].
+#[no_mangle]
+pub unsafe extern "C" fn lb_node_receiver_record_frame_timing(
+    rx: *mut LbReceiverSessionHandle,
+    decode_us: u64,
+    present_us: u64,
+    present_measured: u8,
+) -> LbStatus {
     node_panic_boundary(|| {
         if rx.is_null() || !rx.is_aligned() {
             return LbStatus::InvalidArgument;
         }
         // SAFETY: Validated aligned `rx`.
         let wrapper = unsafe { &*rx };
-        let _ = wrapper.timing_tx.try_send((decode_us, present_us));
+        let Ok(mut g) = wrapper.queue.0.lock() else {
+            return LbStatus::Faulted;
+        };
+        g.rx_timings
+            .record(decode_us, (present_measured != 0).then_some(present_us));
         LbStatus::Ok
     })
 }
@@ -2516,12 +2750,64 @@ pub unsafe extern "C" fn lb_node_receiver_get_telemetry(
         let Ok(g) = wrapper.queue.0.lock() else {
             return LbStatus::Faulted;
         };
-        let tel_snapshot = g.telemetry.as_ref().map_or_else(
-            || summary_to_ffi(&SessionTelemetrySummary::default()),
-            summary_to_ffi,
-        );
+        let tel_snapshot = summary_to_ffi(&g.merged_summary());
         // SAFETY: Validated writable `out_telemetry`.
         unsafe { ptr::write(out_telemetry, tel_snapshot) };
+        LbStatus::Ok
+    })
+}
+
+/// Snapshot bounded FFI receiver queue counters and telemetry availability flags.
+///
+/// # Safety
+/// `rx` and `out_metrics` must be aligned non-null pointers satisfying `LbAbiHeader`.
+#[no_mangle]
+pub unsafe extern "C" fn lb_node_receiver_get_queue_metrics(
+    rx: *const LbReceiverSessionHandle,
+    out_metrics: *mut LbReceiverQueueMetrics,
+) -> LbStatus {
+    node_panic_boundary(|| {
+        if rx.is_null() || !rx.is_aligned() || out_metrics.is_null() {
+            return LbStatus::InvalidArgument;
+        }
+        // SAFETY: Validates `LbAbiHeader` of `out_metrics`.
+        if let Err(s) = unsafe { validate_abi_output(out_metrics) } {
+            return s;
+        }
+        // SAFETY: Validated aligned `rx`.
+        let wrapper = unsafe { &*rx };
+        let Ok(g) = wrapper.queue.0.lock() else {
+            return LbStatus::Faulted;
+        };
+        let summary = g.merged_summary();
+        let q = g.queue_telemetry_snapshot();
+        let raw = LbReceiverQueueMetrics {
+            abi: LbAbiHeader::new::<LbReceiverQueueMetrics>(),
+            queue_capacity: q.queue_capacity,
+            events_produced: q.events_produced,
+            video_frames_produced: q.video_frames_produced,
+            events_consumed: q.events_consumed,
+            video_frames_consumed: q.video_frames_consumed,
+            events_dropped_overflow: q.events_dropped_overflow,
+            events_dropped_gop_recovery: q.events_dropped_gop_recovery,
+            events_pending_current: q.events_pending_current,
+            video_frames_pending_current: q.video_frames_pending_current,
+            events_pending_at_shutdown: q.events_pending_at_shutdown,
+            video_frames_pending_at_shutdown: q.video_frames_pending_at_shutdown,
+            queue_high_water_mark: q.queue_high_water_mark,
+            idr_requests_from_ffi_overflow: q.idr_requests_from_ffi_overflow,
+            clock_sync_available: u8::from(
+                summary.clock_sync_origin != MeasurementOrigin::Unavailable
+                    && summary.clock_sync_rtt_us.is_some(),
+            ),
+            e2e_available: u8::from(
+                summary.end_to_end.origin != MeasurementOrigin::Unavailable
+                    && summary.end_to_end.p95_us.is_some(),
+            ),
+            reserved0: [0u8; 6],
+        };
+        // SAFETY: Validated writable `out_metrics`.
+        unsafe { ptr::write(out_metrics, raw) };
         LbStatus::Ok
     })
 }
@@ -2546,10 +2832,7 @@ pub unsafe extern "C" fn lb_node_receiver_export_telemetry_json(
         let Ok(g) = wrapper.queue.0.lock() else {
             return LbStatus::Faulted;
         };
-        let json = g.telemetry.as_ref().map_or_else(
-            || String::from("{}"),
-            SessionTelemetrySummary::to_sanitized_json,
-        );
+        let json = g.merged_summary().to_sanitized_json();
         let bytes = json.as_bytes();
         // SAFETY: Validated writable `out_written`.
         unsafe { ptr::write(out_written, bytes.len()) };
@@ -2585,6 +2868,8 @@ pub unsafe extern "C" fn lb_node_receiver_stop(rx: *mut LbReceiverSessionHandle)
             });
         }
         if let Ok(mut g) = boxed.queue.0.lock() {
+            g.stopped = true;
+            g.record_shutdown_pending();
             g.events.clear();
         }
         drop(boxed);

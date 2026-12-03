@@ -47,6 +47,8 @@ struct VaapiH264Decoder::Impl {
     int swsHeight{0};
     AVPixelFormat swsSrcFmt{AV_PIX_FMT_NONE};
     bool allowSwFallback{false};
+    uint64_t submittedSinceFlush{0ULL};
+    uint64_t decodedSinceFlush{0ULL};
 };
 
 VaapiH264Decoder::~VaapiH264Decoder() noexcept {
@@ -137,32 +139,13 @@ bool VaapiH264Decoder::Initialize(
     return true;
 }
 
-bool VaapiH264Decoder::DecodePacket(
-    const uint8_t* annexBData,
-    size_t sizeBytes,
+bool VaapiH264Decoder::DrainAvailableFrames(
     std::vector<DecodedRgbaFrame>& outFrames,
+    bool isEofDrain,
     std::string& outError)
 {
-    outFrames.clear();
-    if (m_impl == nullptr || m_impl->codecCtx == nullptr || annexBData == nullptr ||
-        sizeBytes == 0U || sizeBytes > static_cast<size_t>(INT_MAX)) {
-        outError = "decoder uninitialized or invalid Annex-B payload size";
-        return false;
-    }
-
-    av_packet_unref(m_impl->packet);
-    if (av_new_packet(m_impl->packet, static_cast<int>(sizeBytes)) < 0) {
-        ++m_stats.decodeErrors;
-        outError = "av_new_packet failed";
-        return false;
-    }
-    std::memcpy(m_impl->packet->data, annexBData, sizeBytes);
-
-    const int sendRet = avcodec_send_packet(m_impl->codecCtx, m_impl->packet);
-    av_packet_unref(m_impl->packet);
-    if (sendRet < 0 && sendRet != AVERROR(EAGAIN)) {
-        ++m_stats.decodeErrors;
-        outError = "avcodec_send_packet failed: " + FfmpegErrStr(sendRet);
+    if (m_impl == nullptr || m_impl->codecCtx == nullptr) {
+        outError = "decoder uninitialized";
         return false;
     }
 
@@ -240,8 +223,115 @@ bool VaapiH264Decoder::DecodePacket(
 
         outFrames.push_back(std::move(out));
         ++m_stats.framesDecoded;
+        if (isEofDrain) {
+            ++m_stats.framesDecodedDuringDrain;
+        }
+        ++m_impl->decodedSinceFlush;
+        m_stats.inFlightPackets = (m_impl->submittedSinceFlush > m_impl->decodedSinceFlush)
+                                      ? (m_impl->submittedSinceFlush - m_impl->decodedSinceFlush)
+                                      : 0ULL;
     }
     return true;
+}
+
+bool VaapiH264Decoder::DecodePacket(
+    const uint8_t* annexBData,
+    size_t sizeBytes,
+    std::vector<DecodedRgbaFrame>& outFrames,
+    std::string& outError)
+{
+    outFrames.clear();
+    if (m_impl == nullptr || m_impl->codecCtx == nullptr || annexBData == nullptr ||
+        sizeBytes == 0U || sizeBytes > static_cast<size_t>(INT_MAX)) {
+        outError = "decoder uninitialized or invalid Annex-B payload size";
+        return false;
+    }
+
+    av_packet_unref(m_impl->packet);
+    if (av_new_packet(m_impl->packet, static_cast<int>(sizeBytes)) < 0) {
+        ++m_stats.decodeErrors;
+        ++m_stats.sendDrops;
+        outError = "av_new_packet failed";
+        return false;
+    }
+    std::memcpy(m_impl->packet->data, annexBData, sizeBytes);
+
+    constexpr int kMaxSendRetries = 32;
+    int sendRet = 0;
+    for (int attempt = 0; attempt < kMaxSendRetries; ++attempt) {
+        sendRet = avcodec_send_packet(m_impl->codecCtx, m_impl->packet);
+        if (sendRet == 0) {
+            break;
+        }
+        if (sendRet == AVERROR(EAGAIN)) {
+            ++m_stats.eagainRetries;
+            if (!DrainAvailableFrames(outFrames, false, outError)) {
+                av_packet_unref(m_impl->packet);
+                ++m_stats.sendDrops;
+                return false;
+            }
+            continue;
+        }
+        av_packet_unref(m_impl->packet);
+        ++m_stats.decodeErrors;
+        ++m_stats.sendDrops;
+        outError = "avcodec_send_packet failed: " + FfmpegErrStr(sendRet);
+        return false;
+    }
+    av_packet_unref(m_impl->packet);
+    if (sendRet != 0) {
+        ++m_stats.decodeErrors;
+        ++m_stats.sendDrops;
+        outError = "avcodec_send_packet exceeded EAGAIN retry limit";
+        return false;
+    }
+
+    ++m_stats.packetsSubmitted;
+    ++m_impl->submittedSinceFlush;
+    m_stats.inFlightPackets = (m_impl->submittedSinceFlush > m_impl->decodedSinceFlush)
+                                  ? (m_impl->submittedSinceFlush - m_impl->decodedSinceFlush)
+                                  : 0ULL;
+
+    return DrainAvailableFrames(outFrames, false, outError);
+}
+
+void VaapiH264Decoder::FlushForProtectedBlank() noexcept {
+    if (m_impl == nullptr) {
+        return;
+    }
+    const uint64_t pending = (m_impl->submittedSinceFlush > m_impl->decodedSinceFlush)
+                                 ? (m_impl->submittedSinceFlush - m_impl->decodedSinceFlush)
+                                 : 0ULL;
+    m_stats.pendingDiscardedOnBlank += pending;
+    ++m_stats.flushesForProtectedBlank;
+    m_impl->submittedSinceFlush = 0ULL;
+    m_impl->decodedSinceFlush = 0ULL;
+    m_stats.inFlightPackets = 0ULL;
+    if (m_impl->codecCtx != nullptr) {
+        avcodec_flush_buffers(m_impl->codecCtx);
+    }
+}
+
+bool VaapiH264Decoder::DrainEndOfStream(
+    std::vector<DecodedRgbaFrame>& outFrames,
+    std::string& outError)
+{
+    outFrames.clear();
+    if (m_impl == nullptr || m_impl->codecCtx == nullptr) {
+        return true;
+    }
+    const int sendRet = avcodec_send_packet(m_impl->codecCtx, nullptr);
+    if (sendRet < 0 && sendRet != AVERROR_EOF) {
+        ++m_stats.decodeErrors;
+        outError = "avcodec_send_packet(EOF) failed: " + FfmpegErrStr(sendRet);
+        return false;
+    }
+    const bool ok = DrainAvailableFrames(outFrames, true, outError);
+    avcodec_flush_buffers(m_impl->codecCtx);
+    m_impl->submittedSinceFlush = 0ULL;
+    m_impl->decodedSinceFlush = 0ULL;
+    m_stats.inFlightPackets = 0ULL;
+    return ok;
 }
 
 void VaapiH264Decoder::Shutdown() noexcept {

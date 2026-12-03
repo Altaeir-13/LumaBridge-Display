@@ -357,7 +357,10 @@ async fn spake2_pairing_3attempt_budget_input_authz_resume_and_revocation() {
             .expect("clock sample"),
         Some(NodeSignalEvent::ClockSyncUpdated { .. })
     ));
-    assert!(host_sess.telemetry_summary().clock_sync_rtt_us <= 700);
+    assert!(host_sess
+        .telemetry_summary()
+        .clock_sync_rtt_us
+        .is_some_and(|rtt| rtt <= 700));
 
     host_sess
         .send_encoded_frame(OutboundVideoFrame {

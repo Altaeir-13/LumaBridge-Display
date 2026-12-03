@@ -18,8 +18,15 @@ struct DecodedRgbaFrame {
 struct DecoderStats {
     bool vaapiActive{false};
     std::string backendName{"uninitialized"};
+    uint64_t packetsSubmitted{0ULL};
     uint64_t framesDecoded{0ULL};
+    uint64_t framesDecodedDuringDrain{0ULL};
+    uint64_t eagainRetries{0ULL};
+    uint64_t sendDrops{0ULL};
     uint64_t decodeErrors{0ULL};
+    uint64_t flushesForProtectedBlank{0ULL};
+    uint64_t pendingDiscardedOnBlank{0ULL};
+    uint64_t inFlightPackets{0ULL};
 };
 
 /// Real FFmpeg libavcodec H.264 Annex-B decoder prioritizing Intel/AMD VA-API HW decode.
@@ -38,11 +45,20 @@ public:
         size_t sizeBytes,
         std::vector<DecodedRgbaFrame>& outFrames,
         std::string& outError);
+    void FlushForProtectedBlank() noexcept;
+    bool DrainEndOfStream(
+        std::vector<DecodedRgbaFrame>& outFrames,
+        std::string& outError);
     void Shutdown() noexcept;
 
     DecoderStats GetStats() const noexcept { return m_stats; }
 
 private:
+    bool DrainAvailableFrames(
+        std::vector<DecodedRgbaFrame>& outFrames,
+        bool isEofDrain,
+        std::string& outError);
+
     struct Impl;
     Impl* m_impl{nullptr};
     DecoderStats m_stats{};
