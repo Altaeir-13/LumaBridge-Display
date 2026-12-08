@@ -59,19 +59,61 @@ fn cstr_len(s: &[u8]) -> usize {
 }
 
 fn find_free_consecutive_ports(base: u16) -> u16 {
-    for offset in (0..200).step_by(2) {
-        let p = base + offset;
+    for offset in (0..2000u16).step_by(2) {
+        let Some(p) = base.checked_add(offset) else {
+            break;
+        };
+        let Some(p_next) = p.checked_add(1) else {
+            break;
+        };
         if let (Ok(t1), Ok(t2), Ok(u1), Ok(u2)) = (
             TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p))),
-            TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p + 1))),
+            TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p_next))),
             UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], p))),
-            UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], p + 1))),
+            UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], p_next))),
         ) {
             drop((t1, t2, u1, u2));
             return p;
         }
     }
     panic!("failed finding free consecutive port pair near {base}");
+}
+
+/// Atomically reserves a consecutive `(p, p + 1)` pair in a non-ephemeral range, keeping the
+/// second port bound as the collision blocker so `p + 1` cannot be stolen between probe and bind.
+fn reserve_pair_with_second_port_blocked(
+    base: u16,
+    kind: LbNodeTransportKind,
+) -> (u16, Option<UdpSocket>, Option<TcpListener>) {
+    for offset in (0..2000u16).step_by(2) {
+        let Some(p) = base.checked_add(offset) else {
+            break;
+        };
+        let Some(p_next) = p.checked_add(1) else {
+            break;
+        };
+        match kind {
+            LbNodeTransportKind::TcpTls => {
+                if let (Ok(p_probe), Ok(blocker_p1)) = (
+                    TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p))),
+                    TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p_next))),
+                ) {
+                    drop(p_probe);
+                    return (p, None, Some(blocker_p1));
+                }
+            }
+            LbNodeTransportKind::QuicDatagram | LbNodeTransportKind::QuicStream => {
+                if let (Ok(p_probe), Ok(blocker_p1)) = (
+                    UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], p))),
+                    UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], p_next))),
+                ) {
+                    drop(p_probe);
+                    return (p, Some(blocker_p1), None);
+                }
+            }
+        }
+    }
+    panic!("failed reserving consecutive port pair with blocked p+1 near {base}");
 }
 
 fn make_rx_start_cfg(kind: LbNodeTransportKind, bind: &str) -> LbReceiverStartConfig {
@@ -316,23 +358,13 @@ fn fixed_port_second_port_collision_releases_first_socket_quic_and_tcp() {
         LbNodeTransportKind::QuicDatagram,
         LbNodeTransportKind::TcpTls,
     ] {
-        let p = find_free_consecutive_ports(44100);
-        let blocker_udp = if kind == LbNodeTransportKind::TcpTls {
-            None
-        } else {
-            Some(
-                std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], p + 1)))
-                    .expect("udp p+1"),
-            )
+        // Use non-ephemeral bases (below Linux 32768..60999 and Windows 49152..65535) and hold
+        // p + 1 continuously from discovery until explicit release.
+        let base = match kind {
+            LbNodeTransportKind::QuicDatagram | LbNodeTransportKind::QuicStream => 24100,
+            LbNodeTransportKind::TcpTls => 26100,
         };
-        let blocker_tcp = if kind == LbNodeTransportKind::TcpTls {
-            Some(
-                std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], p + 1)))
-                    .expect("tcp p+1"),
-            )
-        } else {
-            None
-        };
+        let (p, blocker_udp, blocker_tcp) = reserve_pair_with_second_port_blocked(base, kind);
 
         let rx_cfg = make_node_cfg(LbNodeRole::Controller, kind, "PartialBindRx");
         let mut rx_node: *mut LbNodeHandle = ptr::null_mut();
