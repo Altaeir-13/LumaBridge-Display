@@ -338,6 +338,21 @@ $cppInventory = @(
         LinkLibs      = @('d3d11.lib', 'dxgi.lib', 'advapi32.lib', 'user32.lib', 'gdi32.lib', 'mfplat.lib', 'mfuuid.lib', 'wmcodecdspuuid.lib', 'ole32.lib')
     },
     [ordered]@{
+        Name          = 'WindowsMirrorSourceTests'
+        SourcePath    = 'windows/driver/tests/WindowsMirrorSourceTests.cpp'
+        Selected      = $true
+        ExpectedCount = 10
+        Categories    = @('DETERMINISTIC_CPU_ONLY', 'WINDOWS_TOOLCHAIN_REQUIRED')
+        Reason        = 'Deterministic WindowsMirrorSource MIRROR vs EXTEND semantics, ProtectedBlank, hotplug, and teardown checks.'
+        CompileInputs = @(
+            'windows\driver\tests\WindowsMirrorSourceTests.cpp',
+            'windows\host\WindowsMirrorSource.cpp'
+        )
+        StdFlag       = '/std:c++17'
+        ExtraFlags    = @('/Od', '/Zi', '/MDd', '/DUNICODE', '/D_UNICODE', '/Iwindows\host', '/Iwindows\driver\LumaBridgeIddDriver')
+        LinkLibs      = @('d3d11.lib', 'dxgi.lib', 'user32.lib', 'gdi32.lib')
+    },
+    [ordered]@{
         Name          = 'DriverPackageValidationTests'
         SourcePath    = 'windows/driver/tests/DriverPackageValidationTests.cpp'
         Selected      = $false
@@ -587,6 +602,7 @@ try {
                 'windows\host\FrameConsumer.cpp',
                 'windows\host\NvencH264Encoder.cpp',
                 'windows\host\H264BitstreamValidator.cpp',
+                'windows\host\WindowsMirrorSource.cpp',
                 ("/Fo{0}\" -f $hostOutDir),
                 ("/Fd{0}\" -f $hostOutDir),
                 ("/Fe:{0}" -f $hostExe),
