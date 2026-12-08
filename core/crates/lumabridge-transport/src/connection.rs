@@ -49,6 +49,16 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+const REMOTE_BITRATE_HINT_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlushedTxOutcome {
+    pub is_protected_blank: bool,
+    pub transmitted: bool,
+    pub force_idr_required: bool,
+    pub dropped_broken_gop_frames: usize,
+}
+
 #[derive(Clone)]
 pub enum PeerTransportLink {
     Quic {
@@ -509,9 +519,12 @@ pub struct OperationalConnection {
     active_session_id: Option<u64>,
     effective_perms: Permissions,
     negotiated_mtu: u16,
-    scheduler: MediaTxScheduler,
+    scheduler: Arc<StdMutex<MediaTxScheduler>>,
     pacer: TokenBucketPacer,
     bitrate_advisor: BitrateAdvisor,
+    min_bitrate_bps: u64,
+    max_bitrate_bps: u64,
+    remote_bitrate_cap: Option<(u64, Instant)>,
     reassembler: Reassembler,
     recovery_by_display: BTreeMap<(u64, u16), GopRecoveryStateMachine>,
     pending_rx_events: VecDeque<MediaRxEvent>,
@@ -553,8 +566,10 @@ impl OperationalConnection {
         } else {
             Direction::AcceptorToInitiator
         };
-        let scheduler =
-            MediaTxScheduler::new(config.max_media_queue_frames, config.max_media_queue_bytes)?;
+        let scheduler = Arc::new(StdMutex::new(MediaTxScheduler::new(
+            config.max_media_queue_frames,
+            config.max_media_queue_bytes,
+        )?));
         let pacer_bps = config
             .pacing_target_bps
             .unwrap_or(config.initial_bitrate_bps);
@@ -564,6 +579,8 @@ impl OperationalConnection {
             config.initial_bitrate_bps,
             config.max_bitrate_bps,
         );
+        let min_bitrate_bps = config.min_bitrate_bps;
+        let max_bitrate_bps = config.max_bitrate_bps;
         let reassembler = Reassembler::new(config.reassembly_config)?;
 
         let peer_did = link.tls_session().peer_identity().device_id();
@@ -584,6 +601,9 @@ impl OperationalConnection {
             scheduler,
             pacer,
             bitrate_advisor,
+            min_bitrate_bps,
+            max_bitrate_bps,
+            remote_bitrate_cap: None,
             reassembler,
             recovery_by_display: BTreeMap::new(),
             pending_rx_events: VecDeque::new(),
@@ -655,12 +675,59 @@ impl OperationalConnection {
     }
 
     #[must_use]
-    pub const fn is_tx_chain_broken(&self) -> bool {
-        self.scheduler.is_chain_broken()
+    pub fn tx_scheduler(&self) -> Arc<StdMutex<MediaTxScheduler>> {
+        Arc::clone(&self.scheduler)
+    }
+
+    #[must_use]
+    pub fn is_idle_timed_out(&self) -> bool {
+        match &self.link {
+            PeerTransportLink::Quic { link, .. } => link.is_idle_timed_out(),
+            PeerTransportLink::Tcp(_) => false,
+        }
+    }
+
+    pub fn configure_session_bitrate_bounds(
+        &mut self,
+        min_bps: u64,
+        initial_bps: u64,
+        max_bps: u64,
+    ) {
+        let clamped_min = min_bps.max(1_000_000);
+        let clamped_max = max_bps.max(clamped_min);
+        let clamped_init = initial_bps.clamp(clamped_min, clamped_max);
+        self.min_bitrate_bps = clamped_min;
+        self.max_bitrate_bps = clamped_max;
+        self.bitrate_advisor = BitrateAdvisor::new(clamped_min, clamped_init, clamped_max);
+        self.pacer.set_target_bps(clamped_init);
+        self.remote_bitrate_cap = None;
+    }
+
+    #[must_use]
+    pub fn effective_recommended_bitrate_bps(&mut self) -> u64 {
+        let now = Instant::now();
+        if let Some((_, expires_at)) = self.remote_bitrate_cap {
+            if now >= expires_at {
+                self.remote_bitrate_cap = None;
+            }
+        }
+        let local_bps = self.bitrate_advisor.current_bitrate_bps();
+        let combined = match self.remote_bitrate_cap {
+            Some((remote_cap, _)) => local_bps.min(remote_cap),
+            None => local_bps,
+        };
+        combined.clamp(self.min_bitrate_bps, self.max_bitrate_bps)
+    }
+
+    #[must_use]
+    pub fn is_tx_chain_broken(&self) -> bool {
+        self.scheduler.lock().map_or(true, |s| s.is_chain_broken())
     }
 
     pub fn take_tx_force_idr_request(&mut self) -> bool {
-        self.scheduler.take_force_idr_request()
+        self.scheduler
+            .lock()
+            .is_ok_and(|mut s| s.take_force_idr_request())
     }
 
     /// Manually activate session state (used after `SessionOpen` or `SessionResume` completion).
@@ -1142,6 +1209,130 @@ impl OperationalConnection {
         Ok(())
     }
 
+    fn notify_chain_broken_locked(&self, broken_gop: Option<u16>) {
+        if let Ok(mut sched) = self.scheduler.lock() {
+            sched.notify_chain_broken(broken_gop);
+        }
+    }
+
+    /// Return the next TX pacing delay if a frame is queued (`None` when queue is empty).
+    #[must_use]
+    pub fn next_tx_pacing_delay(&mut self) -> Option<Duration> {
+        let (empty, front_blank) = match self.scheduler.lock() {
+            Ok(sched) => (sched.is_empty(), sched.front_is_protected_blank()),
+            Err(_) => return None,
+        };
+        if empty {
+            return None;
+        }
+        if front_blank || self.link.transport_kind() != TransportKind::QuicDatagram {
+            return Some(Duration::ZERO);
+        }
+        let max_frame_pace = Duration::from_micros(
+            (self.config.reassembly_config.fragment_timeout_us / 2).max(1_000),
+        );
+        Some(
+            self.pacer
+                .delay_until_sendable(self.elapsed_us(), max_frame_pace),
+        )
+    }
+
+    /// Pop and transmit at most one queued frame (used by the decoupled async FFI TX driver).
+    pub async fn flush_one_ready_frame(
+        &mut self,
+    ) -> Result<Option<FlushedTxOutcome>, TransportError> {
+        if self.phase != ConnectionPhase::OperationalSessionActive
+            || self.active_session_id.is_none()
+        {
+            return Err(TransportError::InvalidConfig(
+                "flush_one_ready_frame requires OperationalSessionActive",
+            ));
+        }
+        let budget = self.current_packet_budget()?;
+        let prepared = {
+            let mut sched = self
+                .scheduler
+                .lock()
+                .map_err(|_| TransportError::InvalidConfig("tx scheduler mutex poisoned"))?;
+            sched.pop_ready(budget)?
+        };
+        let Some(prepared) = prepared else {
+            return Ok(None);
+        };
+
+        if prepared.is_protected_blank {
+            for pkt in &prepared.packets {
+                self.link
+                    .send_stream_frame(
+                        ChannelId::Media,
+                        lumabridge_protocol::limits::MSG_TYPE_MEDIA_VIDEO_FRAGMENT,
+                        FrameFlags::NONE,
+                        pkt,
+                        true,
+                    )
+                    .await?;
+            }
+            self.tx_protected_blanks_sent = self.tx_protected_blanks_sent.saturating_add(1);
+            return Ok(Some(FlushedTxOutcome {
+                is_protected_blank: true,
+                transmitted: true,
+                force_idr_required: false,
+                dropped_broken_gop_frames: 0,
+            }));
+        }
+
+        match self.link.transport_kind() {
+            TransportKind::QuicDatagram => {
+                let max_frame_pace = Duration::from_micros(
+                    (self.config.reassembly_config.fragment_timeout_us / 2).max(1_000),
+                );
+                for pkt in &prepared.packets {
+                    if let PeerTransportLink::Quic { link, .. } = &self.link {
+                        if let Err(err) = link.send_media_datagram(pkt) {
+                            self.notify_chain_broken_locked(Some(prepared.gop_id));
+                            return Err(err);
+                        }
+                    }
+                }
+                self.pacer
+                    .consume_capped(prepared.total_bytes, self.elapsed_us(), max_frame_pace);
+            }
+            TransportKind::QuicStream | TransportKind::TcpTls => {
+                for pkt in &prepared.packets {
+                    if let Err(err) = self
+                        .link
+                        .send_stream_frame(
+                            ChannelId::Media,
+                            lumabridge_protocol::limits::MSG_TYPE_MEDIA_VIDEO_FRAGMENT,
+                            FrameFlags::NONE,
+                            pkt,
+                            false,
+                        )
+                        .await
+                    {
+                        if matches!(err, TransportError::QueueFull(_)) {
+                            self.notify_chain_broken_locked(Some(prepared.gop_id));
+                            return Ok(Some(FlushedTxOutcome {
+                                is_protected_blank: false,
+                                transmitted: false,
+                                force_idr_required: true,
+                                dropped_broken_gop_frames: 1,
+                            }));
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        Ok(Some(FlushedTxOutcome {
+            is_protected_blank: false,
+            transmitted: true,
+            force_idr_required: false,
+            dropped_broken_gop_frames: 0,
+        }))
+    }
+
     /// Send an outbound encoded frame (or `ProtectedBlank`) applying `MediaTxScheduler`, pacing,
     /// and mandatory **reliable** delivery for `ProtectedBlank`.
     pub async fn send_video_frame(
@@ -1156,13 +1347,29 @@ impl OperationalConnection {
             ));
         }
 
-        let outcome = self.scheduler.enqueue(frame);
+        let outcome = {
+            let mut sched = self
+                .scheduler
+                .lock()
+                .map_err(|_| TransportError::InvalidConfig("tx scheduler mutex poisoned"))?;
+            sched.enqueue(frame)
+        };
         if !outcome.admitted {
             return Ok(outcome);
         }
 
         let budget = self.current_packet_budget()?;
-        while let Some(prepared) = self.scheduler.pop_ready(budget)? {
+        loop {
+            let prepared = {
+                let mut sched = self
+                    .scheduler
+                    .lock()
+                    .map_err(|_| TransportError::InvalidConfig("tx scheduler mutex poisoned"))?;
+                sched.pop_ready(budget)?
+            };
+            let Some(prepared) = prepared else {
+                break;
+            };
             if prepared.is_protected_blank {
                 for pkt in &prepared.packets {
                     self.link
@@ -1196,7 +1403,7 @@ impl OperationalConnection {
                     for pkt in &prepared.packets {
                         if let PeerTransportLink::Quic { link, .. } = &self.link {
                             if let Err(err) = link.send_media_datagram(pkt) {
-                                self.scheduler.notify_chain_broken(Some(prepared.gop_id));
+                                self.notify_chain_broken_locked(Some(prepared.gop_id));
                                 return Err(err);
                             }
                         }
@@ -1216,7 +1423,7 @@ impl OperationalConnection {
                             .await
                         {
                             if matches!(err, TransportError::QueueFull(_)) {
-                                self.scheduler.notify_chain_broken(Some(prepared.gop_id));
+                                self.notify_chain_broken_locked(Some(prepared.gop_id));
                                 return Ok(EnqueueOutcome {
                                     admitted: false,
                                     dropped_stale_frames: outcome.dropped_stale_frames,
@@ -1234,10 +1441,17 @@ impl OperationalConnection {
         Ok(outcome)
     }
 
-    /// Apply remote `MediaFeedback` (updates TX `chain_broken` state on `request_idr`).
+    /// Apply remote `MediaFeedback` (updates TX `chain_broken` state on `request_idr` and records bounded remote bitrate cap).
     pub fn on_remote_feedback(&mut self, fb: &MediaFeedback) -> bool {
+        if fb.suggested_bitrate_bps > 0 {
+            let clamped = u64::from(fb.suggested_bitrate_bps)
+                .clamp(self.min_bitrate_bps, self.max_bitrate_bps);
+            self.remote_bitrate_cap = Some((clamped, Instant::now() + REMOTE_BITRATE_HINT_TTL));
+            let effective = self.effective_recommended_bitrate_bps();
+            self.pacer.set_target_bps(effective);
+        }
         if fb.request_idr {
-            self.scheduler.notify_chain_broken(fb.broken_gop_id);
+            self.notify_chain_broken_locked(fb.broken_gop_id);
             return true;
         }
         false
@@ -1608,9 +1822,8 @@ impl OperationalConnection {
         let in_cooldown = self.bitrate_advisor.is_in_cooldown(now_us);
         let snap = self.snapshot_congestion();
         let suggested = self.bitrate_advisor.update(&snap, now_us);
-        if let Some(new_bps) = suggested {
-            self.pacer.set_target_bps(new_bps);
-        }
+        let effective = self.effective_recommended_bitrate_bps();
+        self.pacer.set_target_bps(effective);
         if !in_cooldown {
             if let PeerTransportLink::Quic { link, .. } = &self.link {
                 let qs = link.stats();
@@ -1640,6 +1853,15 @@ impl OperationalConnection {
         let effective_budget = self
             .current_packet_budget()
             .map_or(1140, |b| b.effective_lbwp_packet_budget);
+        let (tx_queue_frames, tx_queue_bytes, dropped_stale_frames, dropped_broken_gop_frames) =
+            self.scheduler.lock().map_or((0, 0, 0, 0), |sched| {
+                (
+                    sched.queued_frames(),
+                    sched.queued_bytes(),
+                    sched.total_dropped_stale(),
+                    sched.total_dropped_broken_gop(),
+                )
+            });
         match &self.link {
             PeerTransportLink::Quic { link, .. } => {
                 let qs = link.stats();
@@ -1668,10 +1890,10 @@ impl OperationalConnection {
                     cwnd_bytes: qs.path.cwnd,
                     pacing_rate_bps: self.bitrate_advisor.current_bitrate_bps(),
                     effective_lbwp_packet_budget: effective_budget,
-                    tx_queue_frames: self.scheduler.queued_frames(),
-                    tx_queue_bytes: self.scheduler.queued_bytes(),
-                    dropped_stale_frames: self.scheduler.total_dropped_stale(),
-                    dropped_broken_gop_frames: self.scheduler.total_dropped_broken_gop(),
+                    tx_queue_frames,
+                    tx_queue_bytes,
+                    dropped_stale_frames,
+                    dropped_broken_gop_frames,
                     idr_requests_emitted: self.tx_idr_requests_emitted,
                     protected_blanks_sent: self.tx_protected_blanks_sent,
                     datagrams_sent: qc.datagrams_sent,
@@ -1688,13 +1910,11 @@ impl OperationalConnection {
                     cwnd_bytes: 0,
                     pacing_rate_bps: self.bitrate_advisor.current_bitrate_bps(),
                     effective_lbwp_packet_budget: effective_budget,
-                    tx_queue_frames: self.scheduler.queued_frames(),
-                    tx_queue_bytes: self.scheduler.queued_bytes(),
-                    dropped_stale_frames: self
-                        .scheduler
-                        .total_dropped_stale()
+                    tx_queue_frames,
+                    tx_queue_bytes,
+                    dropped_stale_frames: dropped_stale_frames
                         .saturating_add(tc.media_pre_socket_drops),
-                    dropped_broken_gop_frames: self.scheduler.total_dropped_broken_gop(),
+                    dropped_broken_gop_frames,
                     idr_requests_emitted: self.tx_idr_requests_emitted,
                     protected_blanks_sent: self.tx_protected_blanks_sent,
                     datagrams_sent: 0,

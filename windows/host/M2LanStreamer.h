@@ -43,6 +43,7 @@ public:
         uint32_t* outNewBitrateBps,
         bool* outSessionClosed) noexcept;
     bool SendProtectedBlank(uint64_t tsUs) noexcept;
+    bool PollSessionClosed() noexcept;
     void Stop() noexcept;
 
     bool IsRunning() const noexcept;
@@ -64,6 +65,7 @@ public:
         return false;
     }
     bool SendProtectedBlank(uint64_t) noexcept { return false; }
+    bool PollSessionClosed() noexcept { return false; }
     void Stop() noexcept {}
     bool IsRunning() const noexcept { return false; }
 };

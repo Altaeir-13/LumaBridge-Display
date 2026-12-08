@@ -275,9 +275,10 @@ bool M2LanStreamer::SubmitEncodedPacket(
         &meta,
         pkt.Bitstream.data(),
         pkt.Bitstream.size());
-    if (st != LB_STATUS_OK) {
-        if (outSessionClosed != nullptr &&
-            (st == LB_STATUS_INVALID_STATE || st == LB_STATUS_FAULTED)) {
+    const bool terminalSubmitError =
+        (st == LB_STATUS_INVALID_STATE || st == LB_STATUS_FAULTED);
+    if (st != LB_STATUS_OK && (st != LB_STATUS_BACKPRESSURE || terminalSubmitError)) {
+        if (outSessionClosed != nullptr && terminalSubmitError) {
             *outSessionClosed = true;
         }
         return false;
@@ -294,20 +295,36 @@ bool M2LanStreamer::SubmitEncodedPacket(
         if (outSessionClosed != nullptr && fb.session_closed != 0U) {
             *outSessionClosed = true;
         }
-        if (outNewBitrateBps != nullptr && fb.recommended_bitrate_bps >= 1000000U) {
+        if (outNewBitrateBps != nullptr && fb.recommended_bitrate_bps > 0U) {
+            const uint32_t clampedRec = (std::max)(1000000U, fb.recommended_bitrate_bps);
             const uint32_t cur = m_impl->lastAppliedBitrateBps;
-            const uint32_t diff = (fb.recommended_bitrate_bps > cur)
-                ? (fb.recommended_bitrate_bps - cur)
-                : (cur - fb.recommended_bitrate_bps);
+            const uint64_t diff = (clampedRec > cur)
+                ? static_cast<uint64_t>(clampedRec - cur)
+                : static_cast<uint64_t>(cur - clampedRec);
             const auto elapsed = std::chrono::steady_clock::now() - m_impl->lastReconfAt;
-            if ((diff * 10U) >= cur && elapsed >= std::chrono::milliseconds(500)) {
-                m_impl->lastAppliedBitrateBps = fb.recommended_bitrate_bps;
+            if ((diff * 10ULL) >= static_cast<uint64_t>(cur) &&
+                elapsed >= std::chrono::milliseconds(500)) {
+                m_impl->lastAppliedBitrateBps = clampedRec;
                 m_impl->lastReconfAt = std::chrono::steady_clock::now();
-                *outNewBitrateBps = fb.recommended_bitrate_bps;
+                *outNewBitrateBps = clampedRec;
             }
         }
     }
-    return true;
+    return (st == LB_STATUS_OK);
+}
+
+bool M2LanStreamer::PollSessionClosed() noexcept {
+    if (m_impl == nullptr || m_impl->session == nullptr) {
+        return false;
+    }
+    LbNodeTelemetry tel{};
+    tel.abi = MakeAbiHeader<LbNodeTelemetry>();
+    LbHostFeedback fb{};
+    fb.abi = MakeAbiHeader<LbHostFeedback>();
+    if (lb_node_host_get_telemetry(m_impl->session, &tel, &fb) != LB_STATUS_OK) {
+        return true;
+    }
+    return fb.session_closed != 0U;
 }
 
 bool M2LanStreamer::SendProtectedBlank(uint64_t tsUs) noexcept {

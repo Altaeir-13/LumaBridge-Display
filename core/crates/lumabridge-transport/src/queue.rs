@@ -157,8 +157,8 @@ impl MediaTxScheduler {
 
         match frame.kind {
             FrameKind::ProtectedBlank => {
-                // Clear obsolete buffered media so blanking takes strict precedence.
-                let purged = self.clear_all_queued();
+                // Clear obsolete buffered media while preserving any already-queued blanks in FIFO order.
+                let purged = self.purge_non_blank_queued();
                 self.chain_broken = true;
                 self.active_gop_id = Some(frame.gop_id);
                 self.force_idr_pending = true;
@@ -332,13 +332,6 @@ impl MediaTxScheduler {
         }))
     }
 
-    fn clear_all_queued(&mut self) -> usize {
-        let count = self.queue.len();
-        self.queue.clear();
-        self.queued_bytes = 0;
-        count
-    }
-
     fn purge_interframes(&mut self) -> usize {
         let mut dropped = 0usize;
         let mut kept = VecDeque::with_capacity(self.queue.len());
@@ -382,6 +375,30 @@ impl MediaTxScheduler {
         self.queued_bytes = self.queued_bytes.saturating_sub(removed.payload.len());
         Some(removed)
     }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    #[must_use]
+    pub fn front_is_protected_blank(&self) -> bool {
+        self.queue
+            .front()
+            .is_some_and(|f| f.kind == FrameKind::ProtectedBlank)
+    }
+
+    #[must_use]
+    pub fn would_overflow_interframe(&self, payload_len: usize) -> bool {
+        self.queue.len() >= self.max_frames
+            || self.queued_bytes.saturating_add(payload_len) > self.max_bytes
+    }
+
+    pub fn purge_non_blank(&mut self) -> usize {
+        let purged = self.purge_non_blank_queued();
+        self.total_dropped_stale = self.total_dropped_stale.saturating_add(purged as u64);
+        purged
+    }
 }
 
 /// Token-bucket pacer smoothing bursty intra/inter packets at a target byte rate.
@@ -411,8 +428,7 @@ impl TokenBucketPacer {
         self.rate_bytes_per_sec = (target_bps / 8).max(1_024);
     }
 
-    /// Consume `packet_bytes` tokens and return extra delay (`0` if sendable immediately).
-    pub fn consume_or_delay(&mut self, packet_bytes: usize, now_us: u64) -> std::time::Duration {
+    fn refill(&mut self, now_us: u64) {
         let cap = self.burst_bytes as f64;
         if let Some(prev) = self.last_refill_us {
             let elapsed_us = now_us.saturating_sub(prev);
@@ -420,12 +436,151 @@ impl TokenBucketPacer {
             self.tokens = (self.tokens + refill).min(cap);
         }
         self.last_refill_us = Some(now_us);
+    }
+
+    /// Return the delay required before the next send is permitted (`0` when `tokens >= 0`).
+    #[must_use]
+    pub fn delay_until_sendable(
+        &mut self,
+        now_us: u64,
+        max_delay: std::time::Duration,
+    ) -> std::time::Duration {
+        self.refill(now_us);
+        if self.tokens >= 0.0 {
+            return std::time::Duration::ZERO;
+        }
+        let deficit = -self.tokens;
+        let secs = deficit / (self.rate_bytes_per_sec as f64);
+        std::time::Duration::from_secs_f64(secs.clamp(0.0, max_delay.as_secs_f64()))
+    }
+
+    /// Consume `packet_bytes` tokens after transmission, flooring negative debt to `max_debt_duration`.
+    pub fn consume_capped(
+        &mut self,
+        packet_bytes: usize,
+        now_us: u64,
+        max_debt_duration: std::time::Duration,
+    ) {
+        self.refill(now_us);
         self.tokens -= packet_bytes as f64;
+        let max_debt = (self.rate_bytes_per_sec as f64) * max_debt_duration.as_secs_f64();
+        if self.tokens < -max_debt {
+            self.tokens = -max_debt;
+        }
+    }
+
+    /// Consume `packet_bytes` tokens and return extra delay (`0` if sendable immediately).
+    pub fn consume_or_delay(&mut self, packet_bytes: usize, now_us: u64) -> std::time::Duration {
+        self.refill(now_us);
+        self.tokens -= packet_bytes as f64;
+        let max_debt = (self.rate_bytes_per_sec as f64) * 0.25;
+        if self.tokens < -max_debt {
+            self.tokens = -max_debt;
+        }
         if self.tokens >= 0.0 {
             return std::time::Duration::ZERO;
         }
         let deficit = -self.tokens;
         let secs = deficit / (self.rate_bytes_per_sec as f64);
         std::time::Duration::from_secs_f64(secs.clamp(0.0, 0.25))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumabridge_protocol::version::CodecId;
+    use std::time::Duration;
+
+    fn make_frame(frame_id: u32, gop_id: u16, kind: FrameKind, bytes: usize) -> OutboundVideoFrame {
+        OutboundVideoFrame {
+            session_id: 1,
+            display_id: 0,
+            codec_id: CodecId::H264,
+            frame_id,
+            gop_id,
+            capture_ts_us: u64::from(frame_id) * 16_667,
+            encode_done_ts_us: u64::from(frame_id) * 16_667 + 500,
+            kind,
+            has_codec_config: matches!(kind, FrameKind::Keyframe { .. }),
+            mirror_source: false,
+            payload: vec![0x5Au8; bytes],
+        }
+    }
+
+    #[test]
+    fn pacer_clamped_delay_does_not_accumulate_unbounded_negative_debt() {
+        let mut pacer = TokenBucketPacer::new(1_500_000, 128 * 1024);
+        let max_delay = Duration::from_millis(75);
+        // Drain initial 128 KiB burst plus large frames repeatedly with zero elapsed refill.
+        for _ in 0..20 {
+            pacer.consume_capped(64 * 1024, 0, max_delay);
+        }
+        let d0 = pacer.delay_until_sendable(0, max_delay);
+        assert!(
+            d0 <= max_delay,
+            "delay must stay bounded by max_delay ({d0:?})"
+        );
+        // After exactly max_delay (75_000 us) elapses, negative debt must be fully cleared.
+        let d1 = pacer.delay_until_sendable(75_000, max_delay);
+        assert_eq!(
+            d1,
+            Duration::ZERO,
+            "negative debt must not carry past one max_delay"
+        );
+    }
+
+    #[test]
+    fn scheduler_protected_blank_never_dropped_and_preserves_order() {
+        let mut sched = MediaTxScheduler::new(4, 1024 * 1024).expect("scheduler");
+        assert!(
+            sched
+                .enqueue(make_frame(
+                    1,
+                    1,
+                    FrameKind::Keyframe { chain_reset: true },
+                    1024
+                ))
+                .admitted
+        );
+        assert!(
+            sched
+                .enqueue(make_frame(2, 1, FrameKind::InterFrame, 1024))
+                .admitted
+        );
+
+        let b1 = sched.enqueue(make_frame(3, 1, FrameKind::ProtectedBlank, 0));
+        assert!(b1.admitted);
+        assert_eq!(b1.dropped_stale_frames, 2);
+
+        // Back-to-back blank must NOT evict the first blank.
+        let b2 = sched.enqueue(make_frame(4, 1, FrameKind::ProtectedBlank, 0));
+        assert!(b2.admitted);
+        assert_eq!(b2.dropped_stale_frames, 0);
+
+        // Post-blank IDR must follow both blanks in FIFO order.
+        let idr = sched.enqueue(make_frame(
+            5,
+            2,
+            FrameKind::Keyframe { chain_reset: true },
+            1024,
+        ));
+        assert!(idr.admitted);
+        assert!(sched.front_is_protected_blank());
+
+        let budget = crate::mtu::compute_packet_budget(
+            crate::config::TransportKind::QuicDatagram,
+            &crate::config::TransportConfig::default(),
+            Some(1200),
+            None,
+        )
+        .expect("budget");
+        let p1 = sched.pop_ready(budget).expect("p1").expect("some");
+        let p2 = sched.pop_ready(budget).expect("p2").expect("some");
+        let p3 = sched.pop_ready(budget).expect("p3").expect("some");
+        assert!(p1.is_protected_blank);
+        assert!(p2.is_protected_blank);
+        assert!(!p3.is_protected_blank);
+        assert!(sched.is_empty());
     }
 }

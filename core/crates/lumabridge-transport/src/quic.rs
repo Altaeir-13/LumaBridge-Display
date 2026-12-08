@@ -558,6 +558,14 @@ impl QuicPeerLink {
         Ok(bytes.to_vec())
     }
 
+    #[must_use]
+    pub fn is_idle_timed_out(&self) -> bool {
+        matches!(
+            self.conn.close_reason(),
+            Some(quinn::ConnectionError::TimedOut)
+        )
+    }
+
     /// Finish the outbound control stream and await peer ACK/stop (bounded) before pairing teardown.
     pub async fn flush_control_and_finish(&self) {
         let stream_opt = self.tx_control.lock().await.take();

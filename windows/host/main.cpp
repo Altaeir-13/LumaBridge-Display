@@ -1961,10 +1961,18 @@ wmain(
                         }
                         if (newBitrateBps >= 1000000U)
                         {
-                            (void)nvencEncoder.UpdateDynamicBitrate(newBitrateBps);
+                            const HRESULT reconfHr = nvencEncoder.UpdateDynamicBitrate(newBitrateBps);
+                            if (!quiet)
+                            {
+                                std::printf(
+                                    "[LB-HOST] Dynamic bitrate updated: %u bps (hr=0x%08lX)\n",
+                                    newBitrateBps,
+                                    static_cast<unsigned long>(reconfHr));
+                            }
                         }
                         if (remoteClosed)
                         {
+                            std::printf("[LB-HOST] Remote session closed; stopping host consumer.\n");
                             (void)SetEvent(stopEvent);
                         }
                     }
