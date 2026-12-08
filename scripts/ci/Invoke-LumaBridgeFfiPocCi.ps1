@@ -262,6 +262,18 @@ try {
 
         Invoke-NativeChecked -Label ("RUN HOST SELFTEST ({0})" -f $mode) -Executable $hostPocExe -Arguments @('--ffi-poc-selftest') -WorkingDirectory $outDir | Out-Null
 
+        $winRxExe = Join-Path $outDir 'lumabridge-windows-receiver.exe'
+        Invoke-NativeChecked -Label ("CL WINDOWS RECEIVER ({0})" -f $mode) -Executable 'cl.exe' -Arguments (@(
+            '/nologo', '/std:c++20', '/W4', '/WX', '/EHsc', $crtFlag) + $optFlags + @(
+            '/DUNICODE', '/D_UNICODE',
+            '/Iwindows\receiver\src', ("/I{0}" -f $incFfi),
+            'windows\receiver\src\main.cpp', 'windows\receiver\src\Config.cpp',
+            'windows\receiver\src\D3d11MfVideoDecoder.cpp', 'windows\receiver\src\D3d11SwapChainPresenter.cpp',
+            ("/Fo{0}\" -f $outDir), ("/Fd{0}\" -f $outDir), ("/Fe:{0}" -f $winRxExe),
+            '/link', $dllLib, 'd3d11.lib', 'dxgi.lib', 'user32.lib', 'gdi32.lib', 'mfplat.lib', 'mfuuid.lib', 'ole32.lib'
+        )) -WorkingDirectory $resolvedRoot | Out-Null
+        Invoke-NativeChecked -Label ("RUN WINDOWS RECEIVER HELP ({0})" -f $mode) -Executable $winRxExe -Arguments @('--help') -WorkingDirectory $outDir | Out-Null
+
         $prodExports = Invoke-NativeChecked -Label ("DUMPBIN PROD EXPORTS ({0})" -f $mode) -Executable 'dumpbin.exe' -Arguments @('/NOLOGO', '/EXPORTS', $prodDll) -WorkingDirectory $outDir
         if (@($prodExports | Select-String -SimpleMatch 'lb_core_poc_trigger_panic').Count -ne 0) {
             throw ("Production DLL '{0}' unexpectedly exported lb_core_poc_trigger_panic." -f $mode)

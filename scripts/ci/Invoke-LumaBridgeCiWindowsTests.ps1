@@ -338,6 +338,23 @@ $cppInventory = @(
         LinkLibs      = @('d3d11.lib', 'dxgi.lib', 'advapi32.lib', 'user32.lib', 'gdi32.lib', 'mfplat.lib', 'mfuuid.lib', 'wmcodecdspuuid.lib', 'ole32.lib')
     },
     [ordered]@{
+        Name          = 'WindowsReceiverTests'
+        SourcePath    = 'windows/receiver/tests/WindowsReceiverTests.cpp'
+        Selected      = $true
+        ExpectedCount = 5
+        Categories    = @('DETERMINISTIC_CPU_ONLY', 'WINDOWS_TOOLCHAIN_REQUIRED')
+        Reason        = 'Deterministic Windows receiver config, letterbox aspect ratio, ProtectedBlank recovery, and decoder/presenter state guards.'
+        CompileInputs = @(
+            'windows\receiver\tests\WindowsReceiverTests.cpp',
+            'windows\receiver\src\Config.cpp',
+            'windows\receiver\src\D3d11MfVideoDecoder.cpp',
+            'windows\receiver\src\D3d11SwapChainPresenter.cpp'
+        )
+        StdFlag       = '/std:c++17'
+        ExtraFlags    = @('/Od', '/Zi', '/MDd', '/DUNICODE', '/D_UNICODE', '/Iwindows\receiver\src')
+        LinkLibs      = @('d3d11.lib', 'dxgi.lib', 'user32.lib', 'gdi32.lib', 'mfplat.lib', 'mfuuid.lib', 'ole32.lib')
+    },
+    [ordered]@{
         Name          = 'DriverPackageValidationTests'
         SourcePath    = 'windows/driver/tests/DriverPackageValidationTests.cpp'
         Selected      = $false
