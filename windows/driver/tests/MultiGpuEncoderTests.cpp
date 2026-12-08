@@ -630,6 +630,6 @@ main(int argc, char* argv[])
         CoUninitialize();
     }
 
-    std::printf("[SUMMARY] MultiGpuEncoderTests: passed=%d/%d failures=%d\n", passed, total, g_failures);
+    std::printf("Summary: %d tests run, %d assertion failures.\n", total, g_failures);
     return (g_failures == 0 && passed == total) ? 0 : 1;
 }
