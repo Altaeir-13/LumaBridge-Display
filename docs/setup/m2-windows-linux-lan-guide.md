@@ -1,5 +1,7 @@
 # Guia de Execução e Qualificação `M2` (`Windows 11 → Linux` em LAN)
 
+> **Status Atual (`M2_COMPLETE = True`):** Todas as `9/9` etapas físicas e administrativas deste roteiro (Wi-Fi LAN, Ethernet RJ45 P2P `1 Gbps`, `Wayland/Hyprland` + `X11` nativo com **Intel iGPU VA-API** via download de superfície → `BGRA32`/SDL2, `tc netem`, desconexão/reconexão, `ProtectedBlank` em sessão ativa e rollback exato do driver) foram **qualificadas e integradas em `origin/dev`** (`8dadfc7178835d60f1b1c6da7212e63bb8c176f9`, árvore qualificada `5a9ffb4e5d22b17d84722b4d0fdca02c426d5168`). Consulte [`m2-windows-linux-report.md`](../architecture/m2-windows-linux-report.md) para os resultados completos. O procedimento abaixo é preservado como roteiro reproduzível de referência.
+
 Este guia descreve como compilar, configurar e executar o primeiro fluxo completo ponta-a-ponta do **LumaBridge Display (`M2`)**: captura GPU no host **Windows 11** (`LumaBridgeIddDriver` + D3D11 compartilhado sem readback CPU + `NVENC H.264`), transporte autenticado (`SPAKE2` + `mTLS` `TLS 1.3` sobre `QUIC` ou `TCP+TLS`) e apresentação hardware **VA-API / Wayland / X11** no receptor **Arch Linux** (ou Linux compatível).
 
 ---
@@ -146,7 +148,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/m2/Invoke-M2Wind
 
 ## 4. Roteiro de Aceite Físico em Duas Fases (`Windows 11 → Linux LAN`, 12 Etapas)
 
-Execute todas as etapas abaixo em ambiente físico dedicado com ambas as máquinas conectadas à mesma LAN (`M2_COMPLETE = False` até conclusão). **Não** altere drivers, firewall, BCD, Secure Boot, `TestSigning` ou configuração administrativa de rede em estação não autorizada sem aprovação explícita.
+Execute todas as etapas abaixo em ambiente físico dedicado com ambas as máquinas conectadas à mesma LAN (este roteiro exigia `M2_COMPLETE = False` até a conclusão integral das fases abaixo, já atingida em `8dadfc71`). **Não** altere drivers, firewall, BCD, Secure Boot, `TestSigning` ou configuração administrativa de rede em estação não autorizada sem aprovação explícita.
 
 ### Fase A — Primeiro Teste Funcional em LAN Física (Etapas 1–6)
 
@@ -177,9 +179,9 @@ Execute todas as etapas abaixo em ambiente físico dedicado com ambas as máquin
 11. **Recuperação e auditoria de vazamentos:** reconecte a sessão após queda e, ao encerrar, verifique saída `leaked_bufs == 0`, desmontagem do monitor virtual no Windows sem handles órfãos (`nvidia-smi` / Gerenciador de Tarefas) e ausência de processos pendentes.
 12. **Limpeza e *rollback*:** remova `tc qdisc` e `netns` temporários (`sudo ip netns del lb-router 2>/dev/null || true`), apague arquivos temporários de rendezvous (`shred -u ./rdv.txt` ou `Remove-Item`), desative/remova o monitor virtual de teste conforme guia `IddCx` e preserve somente os JSONs/hashes sanitizados de evidência.
 
-### Fase C — Matriz de Aceite Final da Campanha Física (`M2_COMPLETE = False` até 6/6 `PASS`)
+### Fase C — Matriz de Aceite Final da Campanha Física (Critérios Normativos `6/6 PASS` — Concluída em `8dadfc71`)
 
-Com `M2_FUNCTIONAL_SMOKE=PASS` (`15 s`) e `M2_SUSTAINED_60S=PASS` (`60 s`) já validados em Wi-Fi 6 + Wayland + VA-API, execute e arquive separadamente os 6 domínios abaixo antes de declarar `M2_COMPLETE=True`:
+Os 6 domínios normativos abaixo (somados às execuções baseline de Wi-Fi 6 + Wayland + Intel VA-API) formam a matriz de aceite exigida para declarar `M2_COMPLETE = True` (todos já aprovados em `5a9ffb4` / `8dadfc71`):
 
 | # | Domínio | Procedimento / Comando | Critério Objetivo de Aceite |
 |---|---|---|---|
