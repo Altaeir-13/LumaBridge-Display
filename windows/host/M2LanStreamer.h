@@ -56,6 +56,9 @@ private:
 /// Real GPU D3D11 + RTX NVENC -> QUIC/TLS 1.3 -> MF MFT Decode + Bitrate Reconf + ProtectedBlank loopback test.
 int RunM2NvencLoopbackSelfTest() noexcept;
 
+/// Real GPU D3D11 + MF Hardware MFT -> QUIC/TLS 1.3 -> MF MFT Decode + Bitrate Reconf + ProtectedBlank loopback test.
+int RunM3MfHardwareLoopbackSelfTest() noexcept;
+
 #else
 
 class M2LanStreamer final {
@@ -71,6 +74,7 @@ public:
 };
 
 inline int RunM2NvencLoopbackSelfTest() noexcept { return 1; }
+inline int RunM3MfHardwareLoopbackSelfTest() noexcept { return 1; }
 
 #endif
 
