@@ -23,7 +23,7 @@ use lumabridge_transport::impairment::{ImpairmentProfile, TcpImpairmentProxy, Ud
 use lumabridge_transport::queue::{MediaTxScheduler, OutboundVideoFrame};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -1151,5 +1151,310 @@ async fn udp_proxy_enforces_bandwidth_cap_without_clamping() {
         mbps <= 8.05,
         "UdpImpairmentProxy must enforce 8 Mbps cap without 500ms backlog clamp (measured {mbps:.2} Mbps in {elapsed_s:.3}s)"
     );
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn effective_bitrate_combines_local_advisor_and_remote_cap_safely() {
+    let mut rng = CheckedOsCryptoRng::preflight().expect("rng");
+    let s_kp = IdentityKeyPair::generate(&mut rng).expect("skp");
+    let r_kp = IdentityKeyPair::generate(&mut rng).expect("rkp");
+    let now = now_unix();
+    let s_cert = generate_self_signed_device_cert(&s_kp, now, now + 3600).expect("sc");
+    let r_cert = generate_self_signed_device_cert(&r_kp, now, now + 3600).expect("rc");
+    let s_id = s_kp.public_identity().clone();
+    let r_id = r_kp.public_identity().clone();
+    let s_dev_id = s_id.device_id();
+    let r_dev_id = r_id.device_id();
+    let trust_r = Arc::new(InMemoryTrustStore::new());
+    let trust_s = Arc::new(InMemoryTrustStore::new());
+    trust_r
+        .insert_trusted_peer_for_testing(
+            &s_id,
+            PeerRole::Host,
+            "H",
+            Permissions::EXTEND_DISPLAY,
+            now,
+        )
+        .expect("tr");
+    trust_s
+        .insert_trusted_peer_for_testing(
+            &r_id,
+            PeerRole::Controller,
+            "R",
+            Permissions::EXTEND_DISPLAY,
+            now,
+        )
+        .expect("ts");
+
+    let cfg = TransportConfig::default();
+    let srv = TransportServer::bind(
+        TransportKind::QuicDatagram,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &r_cert,
+        TlsPeerTrustPolicy::PinnedPeer {
+            trust_store: trust_r.clone(),
+            expected_role: PeerRole::Host,
+            expected_device_id: s_dev_id,
+        },
+        cfg.clone(),
+    )
+    .await
+    .expect("srv");
+    let (cli_res, srv_res) = tokio::join!(
+        connect_client_link(
+            TransportKind::QuicDatagram,
+            srv.local_addr().expect("addr"),
+            &s_cert,
+            TlsPeerTrustPolicy::PinnedPeer {
+                trust_store: trust_s,
+                expected_role: PeerRole::Controller,
+                expected_device_id: r_dev_id,
+            },
+            r_dev_id,
+            LUMABRIDGE_ALPN_V1,
+            now,
+            &cfg,
+        ),
+        srv.accept_link(LUMABRIDGE_ALPN_V1, now),
+    );
+    let mut cli =
+        OperationalConnection::from_link(cli_res.expect("cli"), cfg, true, None).expect("c");
+    let _rx_link = srv_res.expect("srv link");
+
+    // Bound session max_bps = 15 Mbps.
+    cli.configure_session_bitrate_bounds(1_500_000, 15_000_000, 15_000_000);
+    assert_eq!(cli.effective_recommended_bitrate_bps(), 15_000_000);
+
+    // Lower remote hint caps effective bitrate.
+    cli.on_remote_feedback(&lumabridge_protocol::control::MediaFeedback {
+        session_id: 1,
+        display_id: 0,
+        last_complete_frame_id: 1,
+        last_displayed_frame_id: 1,
+        broken_gop_id: None,
+        request_idr: false,
+        decode_p50_us: 0,
+        decode_p95_us: 0,
+        present_p95_us: 0,
+        rx_fps_milli: 60_000,
+        packet_loss_ppm: 0,
+        jitter_us: 0,
+        suggested_bitrate_bps: 3_000_000,
+    });
+    assert_eq!(cli.effective_recommended_bitrate_bps(), 3_000_000);
+
+    // Higher remote hint (e.g. 60 Mbps) is clamped to session max_bps=15 Mbps; 0 is ignored.
+    cli.on_remote_feedback(&lumabridge_protocol::control::MediaFeedback {
+        session_id: 1,
+        display_id: 0,
+        last_complete_frame_id: 2,
+        last_displayed_frame_id: 2,
+        broken_gop_id: None,
+        request_idr: false,
+        decode_p50_us: 0,
+        decode_p95_us: 0,
+        present_p95_us: 0,
+        rx_fps_milli: 60_000,
+        packet_loss_ppm: 0,
+        jitter_us: 0,
+        suggested_bitrate_bps: 60_000_000,
+    });
+    assert_eq!(cli.effective_recommended_bitrate_bps(), 15_000_000);
+    cli.on_remote_feedback(&lumabridge_protocol::control::MediaFeedback {
+        session_id: 1,
+        display_id: 0,
+        last_complete_frame_id: 3,
+        last_displayed_frame_id: 3,
+        broken_gop_id: None,
+        request_idr: false,
+        decode_p50_us: 0,
+        decode_p95_us: 0,
+        present_p95_us: 0,
+        rx_fps_milli: 60_000,
+        packet_loss_ppm: 0,
+        jitter_us: 0,
+        suggested_bitrate_bps: 0,
+    });
+    assert_eq!(cli.effective_recommended_bitrate_bps(), 15_000_000);
+}
+
+#[tokio::test]
+async fn decoupled_tx_under_2pct_loss_drops_stale_pframes_sets_force_idr_and_recovers_bitrate() {
+    let mut rng = CheckedOsCryptoRng::preflight().expect("rng");
+    let s_kp = IdentityKeyPair::generate(&mut rng).expect("skp");
+    let r_kp = IdentityKeyPair::generate(&mut rng).expect("rkp");
+    let now = now_unix();
+    let s_cert = generate_self_signed_device_cert(&s_kp, now, now + 3600).expect("sc");
+    let r_cert = generate_self_signed_device_cert(&r_kp, now, now + 3600).expect("rc");
+    let s_id = s_kp.public_identity().clone();
+    let r_id = r_kp.public_identity().clone();
+    let s_dev_id = s_id.device_id();
+    let r_dev_id = r_id.device_id();
+    let s_store = Arc::new(InMemoryTrustStore::new());
+    let r_store = Arc::new(InMemoryTrustStore::new());
+    s_store
+        .insert_trusted_peer_for_testing(
+            &r_id,
+            PeerRole::Controller,
+            "Rx",
+            Permissions::EXTEND_DISPLAY,
+            now,
+        )
+        .expect("s");
+    r_store
+        .insert_trusted_peer_for_testing(
+            &s_id,
+            PeerRole::Host,
+            "Host",
+            Permissions::EXTEND_DISPLAY,
+            now,
+        )
+        .expect("r");
+
+    let cfg = TransportConfig::default();
+    let srv = TransportServer::bind(
+        TransportKind::QuicDatagram,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &r_cert,
+        TlsPeerTrustPolicy::PinnedPeer {
+            trust_store: r_store.clone(),
+            expected_role: PeerRole::Host,
+            expected_device_id: s_dev_id,
+        },
+        cfg.clone(),
+    )
+    .await
+    .expect("srv");
+    let proxy = UdpImpairmentProxy::start(
+        srv.local_addr().expect("addr"),
+        0x5EED_0006,
+        ImpairmentProfile {
+            base_delay_ms: 6,
+            jitter_ms: 3,
+            drop_ppm: 20_000, // 2% loss matching Step 06 netem
+            ..ImpairmentProfile::default()
+        },
+    )
+    .await
+    .expect("proxy");
+
+    let (cli_res, srv_res) = tokio::join!(
+        connect_client_link(
+            TransportKind::QuicDatagram,
+            proxy.listen_addr(),
+            &s_cert,
+            TlsPeerTrustPolicy::PinnedPeer {
+                trust_store: s_store.clone(),
+                expected_role: PeerRole::Controller,
+                expected_device_id: r_dev_id,
+            },
+            r_dev_id,
+            LUMABRIDGE_ALPN_V1,
+            now,
+            &cfg,
+        ),
+        srv.accept_link(LUMABRIDGE_ALPN_V1, now),
+    );
+    let mut cli = OperationalConnection::from_link(cli_res.expect("cli"), cfg.clone(), true, None)
+        .expect("c");
+    let mut rx =
+        OperationalConnection::from_link(srv_res.expect("srv"), cfg, false, None).expect("r");
+
+    let rx_task = tokio::spawn(async move {
+        rx.handshake_acceptor(r_dev_id, r_store.as_ref(), PeerRole::Host, caps())
+            .await
+            .expect("ha");
+        rx.set_active_session(42, Permissions::EXTEND_DISPLAY);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let _ = rx.recv_media_event(Duration::from_millis(20)).await;
+        }
+        rx
+    });
+
+    cli.handshake_initiator(
+        s_dev_id,
+        s_store.as_ref(),
+        PeerRole::Controller,
+        "0.1.0",
+        caps(),
+    )
+    .await
+    .expect("hi");
+    cli.set_active_session(42, Permissions::EXTEND_DISPLAY);
+    cli.configure_session_bitrate_bounds(1_500_000, 15_000_000, 15_000_000);
+
+    let sched = cli.tx_scheduler();
+    let mut saw_overflow_force_idr = false;
+    let mut gop_id = 1u16;
+    for fid in 1..=90u32 {
+        let is_key = fid == 1 || fid % 30 == 0;
+        if is_key && fid > 1 {
+            gop_id += 1;
+        }
+        let t_enq = Instant::now();
+        let outcome = sched.lock().expect("lock").enqueue(OutboundVideoFrame {
+            session_id: 42,
+            display_id: 0,
+            codec_id: CodecId::H264,
+            frame_id: fid,
+            gop_id,
+            capture_ts_us: u64::from(fid) * 16_667,
+            encode_done_ts_us: u64::from(fid) * 16_667 + 400,
+            kind: if is_key {
+                FrameKind::Keyframe { chain_reset: true }
+            } else {
+                FrameKind::InterFrame
+            },
+            has_codec_config: is_key,
+            mirror_source: false,
+            payload: vec![0xAB; 24 * 1024],
+        });
+        assert!(t_enq.elapsed() < Duration::from_millis(5));
+        if outcome.force_idr_required {
+            saw_overflow_force_idr = true;
+        }
+        assert!(sched.lock().expect("lock").queued_frames() <= 4);
+        if let Some(d) = cli.next_tx_pacing_delay() {
+            if !d.is_zero() {
+                tokio::time::sleep(d.min(Duration::from_millis(12))).await;
+            }
+        }
+        let _ = cli.flush_one_ready_frame().await;
+        let _ = cli.poll_congestion_and_advise_bitrate();
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+
+    let min_seen_bps = cli.effective_recommended_bitrate_bps();
+    assert!(
+        min_seen_bps < 15_000_000 || saw_overflow_force_idr,
+        "2% loss or queue pressure must trigger bitrate reduction or ForceIdr (bps={min_seen_bps}, force_idr={saw_overflow_force_idr})"
+    );
+    // Clear impairment and verify advisor recovers upward.
+    proxy.set_profile(ImpairmentProfile::default());
+    for i in 0..10u32 {
+        tokio::time::sleep(Duration::from_millis(110)).await;
+        let _ = sched.lock().expect("lock").enqueue(OutboundVideoFrame {
+            session_id: 42,
+            display_id: 0,
+            codec_id: CodecId::H264,
+            frame_id: 100 + i,
+            gop_id: gop_id + 1,
+            capture_ts_us: (100 + u64::from(i)) * 16_667,
+            encode_done_ts_us: (100 + u64::from(i)) * 16_667 + 400,
+            kind: FrameKind::Keyframe { chain_reset: true },
+            has_codec_config: true,
+            mirror_source: false,
+            payload: vec![0xCD; 4096],
+        });
+        let _ = cli.flush_one_ready_frame().await;
+        let _ = cli.poll_congestion_and_advise_bitrate();
+    }
+    assert!(
+        cli.effective_recommended_bitrate_bps() >= min_seen_bps,
+        "bitrate must not stay depressed below min_seen_bps after loss clears"
+    );
+    let _ = rx_task.await;
     proxy.shutdown().await;
 }

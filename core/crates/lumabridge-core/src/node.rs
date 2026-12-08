@@ -42,13 +42,14 @@ use lumabridge_security::trust_store::{
 };
 use lumabridge_transport::config::{TransportConfig, TransportKind};
 use lumabridge_transport::connection::{
-    connect_client_link_with_clock, ConnectionRegistry, MediaRxEvent, NegotiatedSessionInfo,
-    OperationalConnection, PairingConnection, PeerTransportLink, TransportServer,
+    connect_client_link_with_clock, ConnectionRegistry, FlushedTxOutcome, MediaRxEvent,
+    NegotiatedSessionInfo, OperationalConnection, PairingConnection, PeerTransportLink,
+    TransportServer,
 };
 use lumabridge_transport::error::TransportError;
-use lumabridge_transport::queue::{EnqueueOutcome, OutboundVideoFrame};
+use lumabridge_transport::queue::{EnqueueOutcome, MediaTxScheduler, OutboundVideoFrame};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 /// Privacy-sanitized errors emitted by [`LumaBridgeNode`] and [`ActiveNodeSession`].
@@ -1656,6 +1657,98 @@ impl ActiveNodeSession {
         &self,
     ) -> lumabridge_transport::metrics::CongestionSnapshot {
         self.conn.snapshot_congestion()
+    }
+
+    pub fn configure_session_bitrate_bounds(
+        &mut self,
+        min_bps: u64,
+        initial_bps: u64,
+        max_bps: u64,
+    ) {
+        self.conn
+            .configure_session_bitrate_bounds(min_bps, initial_bps, max_bps);
+    }
+
+    #[must_use]
+    pub fn tx_scheduler(&self) -> Arc<StdMutex<MediaTxScheduler>> {
+        self.conn.tx_scheduler()
+    }
+
+    #[must_use]
+    pub fn next_tx_pacing_delay(&mut self) -> Option<Duration> {
+        self.conn.next_tx_pacing_delay()
+    }
+
+    #[must_use]
+    pub fn is_idle_timed_out(&self) -> bool {
+        self.conn.is_idle_timed_out()
+    }
+
+    #[must_use]
+    pub fn effective_recommended_bitrate_bps(&mut self) -> u64 {
+        self.conn.effective_recommended_bitrate_bps()
+    }
+
+    pub fn poll_congestion_and_advise_bitrate(
+        &mut self,
+    ) -> (lumabridge_transport::metrics::CongestionSnapshot, u64) {
+        let (snap, _) = self.conn.poll_congestion_and_advise_bitrate();
+        let effective = self.conn.effective_recommended_bitrate_bps();
+        (snap, effective)
+    }
+
+    pub fn sync_dropped_frames_from_scheduler(&mut self) {
+        let snap = self.conn.snapshot_congestion();
+        let total_drops = snap
+            .dropped_stale_frames
+            .saturating_add(snap.dropped_broken_gop_frames);
+        if total_drops > self.telemetry.dropped_frames {
+            self.telemetry.dropped_frames = total_drops;
+        }
+    }
+
+    /// Flush at most one queued frame from the decoupled `MediaTxScheduler`.
+    pub async fn flush_one_ready_frame(&mut self) -> Result<Option<FlushedTxOutcome>, NodeError> {
+        let out = self.conn.flush_one_ready_frame().await?;
+        if let Some(res) = out {
+            if res.is_protected_blank && res.transmitted {
+                self.telemetry.protected_blanks = self.telemetry.protected_blanks.saturating_add(1);
+            } else if res.transmitted {
+                self.telemetry.frames_sent = self.telemetry.frames_sent.saturating_add(1);
+            }
+        }
+        self.sync_dropped_frames_from_scheduler();
+        Ok(out)
+    }
+
+    /// Drain bounded queued outbound frames (including any `ProtectedBlank`) within a short cap,
+    /// then close gracefully with `SessionClose`.
+    pub async fn drain_protected_blanks_and_close(mut self, reason: CloseReasonCode) {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            match self.conn.next_tx_pacing_delay() {
+                None => break,
+                Some(delay) if !delay.is_zero() => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if delay > remaining {
+                        break;
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+                Some(_) => {}
+            }
+            if !matches!(self.flush_one_ready_frame().await, Ok(Some(_))) {
+                break;
+            }
+        }
+        if let Ok(mut sched) = self.conn.tx_scheduler().lock() {
+            let _ = sched.purge_non_blank();
+        }
+        while matches!(self.flush_one_ready_frame().await, Ok(Some(_))) {}
+        self.conn.close_gracefully(reason).await;
     }
 
     /// Gracefully close the session sending `SessionClose`.

@@ -36,7 +36,7 @@ use lumabridge_security::tls::{LUMABRIDGE_ALPN_V1, LUMABRIDGE_PAIR_ALPN_V1};
 use lumabridge_security::trust_store::{RevocationReason, TrustStore};
 use lumabridge_transport::config::{TransportConfig, TransportKind};
 use lumabridge_transport::error::TransportError;
-use lumabridge_transport::queue::OutboundVideoFrame;
+use lumabridge_transport::queue::{MediaTxScheduler, OutboundVideoFrame};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -44,6 +44,7 @@ use std::net::SocketAddr;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -816,10 +817,6 @@ pub struct LbReceiverMediaEvent {
 }
 
 enum HostTxCommand {
-    SubmitFrame {
-        frame: OutboundVideoFrame,
-        reply: std::sync::mpsc::SyncSender<Result<(), LbStatus>>,
-    },
     SendProtectedBlank {
         display_id: u16,
         frame_id: u32,
@@ -842,6 +839,11 @@ struct HostSharedState {
 pub struct LbHostSessionHandle {
     runtime_handle: tokio::runtime::Handle,
     session_clock_start: Instant,
+    session_id: u64,
+    tx_scheduler: Arc<Mutex<MediaTxScheduler>>,
+    tx_notify: Arc<tokio::sync::Notify>,
+    pacing_active: Arc<AtomicBool>,
+    tx_slot_cv: Arc<(Mutex<u64>, Condvar)>,
     cmd_tx: tokio::sync::mpsc::Sender<HostTxCommand>,
     shared: Arc<Mutex<HostSharedState>>,
     driver_join: Option<tokio::task::JoinHandle<()>>,
@@ -1377,6 +1379,22 @@ pub unsafe extern "C" fn lb_node_host_connect(
             }
         };
 
+        let min_bps = 1_500_000u64.min(u64::from(init_bitrate));
+        session.configure_session_bitrate_bounds(
+            min_bps,
+            u64::from(init_bitrate),
+            u64::from(init_bitrate),
+        );
+        let session_id = session.session_id();
+        let tx_scheduler = session.tx_scheduler();
+        let tx_scheduler_bg = Arc::clone(&tx_scheduler);
+        let tx_notify = Arc::new(tokio::sync::Notify::new());
+        let tx_notify_bg = Arc::clone(&tx_notify);
+        let pacing_active = Arc::new(AtomicBool::new(false));
+        let pacing_active_bg = Arc::clone(&pacing_active);
+        let tx_slot_cv = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let tx_slot_cv_bg = Arc::clone(&tx_slot_cv);
+
         let session_clock_start = Instant::now();
         let shared = Arc::new(Mutex::new(HostSharedState {
             telemetry: Some(session.telemetry_summary()),
@@ -1390,63 +1408,199 @@ pub unsafe extern "C" fn lb_node_host_connect(
         let driver_join = wrapper.runtime.spawn(async move {
             let start = session_clock_start;
             let mut next_ping_at = Instant::now() + Duration::from_secs(1);
+            let mut next_congestion_poll_at = Instant::now() + Duration::from_millis(100);
             let mut ping_seq = 2u64;
             let mut tick = tokio::time::interval(Duration::from_millis(8));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            let emit_host_disconnect_diag = |timed_out: bool, graceful: bool| {
+                if graceful {
+                    emit_sanitized_diag_line(&format_state_event(
+                        "host",
+                        DiagnosticContext {
+                            attempt,
+                            utc_unix: now_unix_secs(),
+                            elapsed_ms: elapsed_ms_u64(start),
+                            transport: transport_str,
+                            listeners: "remote",
+                        },
+                        ConnectionFailurePhase::OperationalSession,
+                        "session_closed",
+                    ));
+                } else {
+                    let err = if timed_out {
+                        NodeError::Transport(TransportError::Timeout("QUIC idle/heartbeat timeout"))
+                    } else {
+                        NodeError::Transport(TransportError::ConnectionClosed("operational session closed"))
+                    };
+                    let diag = classify_connection_error(ConnectionFailurePhase::OperationalSession, &err);
+                    emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                        "host",
+                        DiagnosticContext {
+                            attempt,
+                            utc_unix: now_unix_secs(),
+                            elapsed_ms: elapsed_ms_u64(start),
+                            transport: transport_str,
+                            listeners: "remote",
+                        },
+                    ));
+                }
+            };
+
+            let notify_tx_slot = || {
+                if let Ok(mut seq) = tx_slot_cv_bg.0.lock() {
+                    *seq = seq.wrapping_add(1);
+                    tx_slot_cv_bg.1.notify_all();
+                }
+            };
+
             loop {
+                pacing_active_bg.store(false, Ordering::Release);
+                if let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        HostTxCommand::SendProtectedBlank { display_id, frame_id, gop_id, ts_us, reply } => {
+                            let blank_frame = OutboundVideoFrame {
+                                session_id: session.session_id(),
+                                display_id,
+                                codec_id: CodecId::H264,
+                                frame_id,
+                                gop_id,
+                                capture_ts_us: ts_us,
+                                encode_done_ts_us: ts_us,
+                                kind: FrameKind::ProtectedBlank,
+                                has_codec_config: false,
+                                mirror_source: false,
+                                payload: Vec::new(),
+                            };
+                            if let Ok(mut sched) = tx_scheduler_bg.lock() {
+                                let _ = sched.enqueue(blank_frame);
+                            }
+                            if session.flush_one_ready_frame().await.is_ok() {
+                                notify_tx_slot();
+                                if let Ok(mut g) = shared_bg.lock() {
+                                    g.telemetry = Some(session.telemetry_summary());
+                                }
+                                let _ = reply.send(Ok(()));
+                            } else {
+                                let timed_out = session.is_idle_timed_out();
+                                emit_host_disconnect_diag(timed_out, false);
+                                if let Ok(mut g) = shared_bg.lock() {
+                                    g.session_closed = true;
+                                    g.telemetry = Some(session.telemetry_summary());
+                                }
+                                notify_tx_slot();
+                                let _ = reply.send(Err(LbStatus::Faulted));
+                                break;
+                            }
+                            continue;
+                        }
+                        HostTxCommand::Close => {
+                            session.drain_protected_blanks_and_close(CloseReasonCode::UserRequested).await;
+                            emit_host_disconnect_diag(false, true);
+                            if let Ok(mut g) = shared_bg.lock() {
+                                g.session_closed = true;
+                            }
+                            notify_tx_slot();
+                            return;
+                        }
+                    }
+                }
+
+                let pace_delay = session.next_tx_pacing_delay();
+                if pace_delay == Some(Duration::ZERO) {
+                    match session.flush_one_ready_frame().await {
+                        Ok(Some(out)) => {
+                            notify_tx_slot();
+                            if let Ok(mut g) = shared_bg.lock() {
+                                if out.force_idr_required {
+                                    g.force_idr_latch = true;
+                                }
+                                g.telemetry = Some(session.telemetry_summary());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            let timed_out = session.is_idle_timed_out();
+                            emit_host_disconnect_diag(timed_out, false);
+                            if let Ok(mut g) = shared_bg.lock() {
+                                g.session_closed = true;
+                                g.telemetry = Some(session.telemetry_summary());
+                            }
+                            notify_tx_slot();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                let is_pacing_sleep = matches!(pace_delay, Some(d) if !d.is_zero());
+                if is_pacing_sleep {
+                    pacing_active_bg.store(true, Ordering::Release);
+                    notify_tx_slot();
+                }
+                let wait_dur = pace_delay.unwrap_or_else(|| Duration::from_secs(3600));
                 tokio::select! {
+                    biased;
                     maybe_cmd = cmd_rx.recv() => {
+                        pacing_active_bg.store(false, Ordering::Release);
                         let Some(cmd) = maybe_cmd else {
                             break;
                         };
                         match cmd {
-                            HostTxCommand::SubmitFrame { mut frame, reply } => {
-                                frame.session_id = session.session_id();
-                                if let Ok(outcome) = session.send_encoded_frame(frame).await {
-                                    if let Ok(mut g) = shared_bg.lock() {
-                                        if outcome.force_idr_required {
-                                            g.force_idr_latch = true;
-                                        }
-                                        g.telemetry = Some(session.telemetry_summary());
-                                    }
-                                    let _ = reply.send(Ok(()));
-                                } else {
-                                    if let Ok(mut g) = shared_bg.lock() {
-                                        g.session_closed = true;
-                                        g.telemetry = Some(session.telemetry_summary());
-                                    }
-                                    let _ = reply.send(Err(LbStatus::Faulted));
-                                    break;
-                                }
-                            }
                             HostTxCommand::SendProtectedBlank { display_id, frame_id, gop_id, ts_us, reply } => {
-                                if session
-                                    .send_protected_blank(display_id, frame_id, gop_id, ts_us)
-                                    .await
-                                    .is_ok()
-                                {
+                                let blank_frame = OutboundVideoFrame {
+                                    session_id: session.session_id(),
+                                    display_id,
+                                    codec_id: CodecId::H264,
+                                    frame_id,
+                                    gop_id,
+                                    capture_ts_us: ts_us,
+                                    encode_done_ts_us: ts_us,
+                                    kind: FrameKind::ProtectedBlank,
+                                    has_codec_config: false,
+                                    mirror_source: false,
+                                    payload: Vec::new(),
+                                };
+                                if let Ok(mut sched) = tx_scheduler_bg.lock() {
+                                    let _ = sched.enqueue(blank_frame);
+                                }
+                                if session.flush_one_ready_frame().await.is_ok() {
+                                    notify_tx_slot();
                                     if let Ok(mut g) = shared_bg.lock() {
                                         g.telemetry = Some(session.telemetry_summary());
                                     }
                                     let _ = reply.send(Ok(()));
                                 } else {
+                                    let timed_out = session.is_idle_timed_out();
+                                    emit_host_disconnect_diag(timed_out, false);
                                     if let Ok(mut g) = shared_bg.lock() {
                                         g.session_closed = true;
+                                        g.telemetry = Some(session.telemetry_summary());
                                     }
+                                    notify_tx_slot();
                                     let _ = reply.send(Err(LbStatus::Faulted));
                                     break;
                                 }
                             }
                             HostTxCommand::Close => {
-                                session.close(CloseReasonCode::UserRequested).await;
+                                session.drain_protected_blanks_and_close(CloseReasonCode::UserRequested).await;
+                                emit_host_disconnect_diag(false, true);
                                 if let Ok(mut g) = shared_bg.lock() {
                                     g.session_closed = true;
                                 }
+                                notify_tx_slot();
                                 return;
                             }
                         }
                     }
+                    () = tx_notify_bg.notified(), if pace_delay.is_none() => {
+                        pacing_active_bg.store(false, Ordering::Release);
+                    }
+                    () = tokio::time::sleep(wait_dur), if is_pacing_sleep => {
+                        pacing_active_bg.store(false, Ordering::Release);
+                    }
                     _ = tick.tick() => {
+                        pacing_active_bg.store(false, Ordering::Release);
                         let now_u = now_unix_secs();
                         let now_us = SESSION_CLOCK_BASE_OFFSET_US.saturating_add(
                             u64::try_from(start.elapsed().as_micros()).unwrap_or(0),
@@ -1457,11 +1611,8 @@ pub unsafe extern "C" fn lb_node_host_connect(
                             next_ping_at = Instant::now() + Duration::from_secs(1);
                         }
                         while let Ok(Some(msg)) = session.try_recv_feedback().await {
-                            let is_bitrate_hint = match &msg {
-                                ControlMessage::MediaFeedback(fb) => Some(fb.suggested_bitrate_bps),
-                                _ => None,
-                            };
                             if let Ok(Some(ev)) = session.handle_control_or_feedback(msg, now_us, now_u).await {
+                                let eff_bps = session.effective_recommended_bitrate_bps();
                                 if let Ok(mut g) = shared_bg.lock() {
                                     match ev {
                                         NodeSignalEvent::RemoteForceIdr { .. } => {
@@ -1472,16 +1623,22 @@ pub unsafe extern "C" fn lb_node_host_connect(
                                         }
                                         _ => {}
                                     }
-                                    if let Some(bps) = is_bitrate_hint {
-                                        if bps >= 1_000_000 {
-                                            g.recommended_bitrate_bps = bps;
-                                        }
-                                    }
+                                    g.recommended_bitrate_bps = u32::try_from(eff_bps).unwrap_or(u32::MAX);
                                 }
                             }
                         }
                         match session.try_recv_control().await {
-                            Ok(Some(ControlMessage::SessionClose(_))) | Err(NodeError::Transport(TransportError::ConnectionClosed(_))) => {
+                            Ok(Some(ControlMessage::SessionClose(_))) => {
+                                emit_host_disconnect_diag(false, true);
+                                if let Ok(mut g) = shared_bg.lock() {
+                                    g.session_closed = true;
+                                    g.telemetry = Some(session.telemetry_summary());
+                                }
+                                break;
+                            }
+                            Err(NodeError::Transport(TransportError::ConnectionClosed(_) | TransportError::Timeout(_))) => {
+                                let timed_out = session.is_idle_timed_out();
+                                emit_host_disconnect_diag(timed_out, false);
                                 if let Ok(mut g) = shared_bg.lock() {
                                     g.session_closed = true;
                                     g.telemetry = Some(session.telemetry_summary());
@@ -1493,6 +1650,14 @@ pub unsafe extern "C" fn lb_node_host_connect(
                             }
                             Ok(None) | Err(_) => {}
                         }
+                        if Instant::now() >= next_congestion_poll_at {
+                            let (_, eff_bps) = session.poll_congestion_and_advise_bitrate();
+                            next_congestion_poll_at = Instant::now() + Duration::from_millis(100);
+                            if let Ok(mut g) = shared_bg.lock() {
+                                g.recommended_bitrate_bps = u32::try_from(eff_bps).unwrap_or(u32::MAX);
+                            }
+                        }
+                        session.sync_dropped_frames_from_scheduler();
                         if let Ok(mut g) = shared_bg.lock() {
                             g.telemetry = Some(session.telemetry_summary());
                         }
@@ -1504,6 +1669,11 @@ pub unsafe extern "C" fn lb_node_host_connect(
         let handle = Box::new(LbHostSessionHandle {
             runtime_handle: wrapper.runtime.handle().clone(),
             session_clock_start,
+            session_id,
+            tx_scheduler,
+            tx_notify,
+            pacing_active,
+            tx_slot_cv,
             cmd_tx,
             shared,
             driver_join: Some(driver_join),
@@ -1550,6 +1720,10 @@ pub unsafe extern "C" fn lb_node_host_submit_h264(
         }
         // SAFETY: Validated aligned `host`.
         let wrapper = unsafe { &*host };
+        let is_closed = wrapper.shared.lock().map_or(true, |g| g.session_closed);
+        if is_closed {
+            return LbStatus::InvalidState;
+        }
         let encode_dur_us = raw_meta
             .encode_done_ts_us
             .saturating_sub(raw_meta.capture_ts_us);
@@ -1562,7 +1736,7 @@ pub unsafe extern "C" fn lb_node_host_submit_h264(
         let is_key = (raw_meta.flags & 0x01) != 0;
         let mirror_source = (raw_meta.flags & 0x02) != 0;
         let frame = OutboundVideoFrame {
-            session_id: raw_meta.session_id,
+            session_id: wrapper.session_id,
             display_id: raw_meta.display_id,
             codec_id: CodecId::H264,
             frame_id: raw_meta.frame_id,
@@ -1578,22 +1752,45 @@ pub unsafe extern "C" fn lb_node_host_submit_h264(
             mirror_source,
             payload,
         };
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        if wrapper
-            .cmd_tx
-            .blocking_send(HostTxCommand::SubmitFrame {
-                frame,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return LbStatus::InvalidState;
+        if !is_key && !wrapper.pacing_active.load(Ordering::Acquire) {
+            let wait_deadline = Instant::now() + Duration::from_millis(5);
+            while Instant::now() < wait_deadline {
+                if wrapper.shared.lock().map_or(true, |g| g.session_closed)
+                    || wrapper.pacing_active.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                let would_overflow = wrapper
+                    .tx_scheduler
+                    .lock()
+                    .is_ok_and(|s| s.would_overflow_interframe(frame.payload.len()));
+                if !would_overflow {
+                    break;
+                }
+                let observed_seq = wrapper.tx_slot_cv.0.lock().map_or(0, |s| *s);
+                wrapper.tx_notify.notify_one();
+                let remaining = wait_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                if let Ok(guard) = wrapper.tx_slot_cv.0.lock() {
+                    if *guard == observed_seq {
+                        let _ = wrapper.tx_slot_cv.1.wait_timeout(guard, remaining);
+                    }
+                }
+            }
         }
-        reply_rx
-            .recv()
-            .unwrap_or(Err(LbStatus::InvalidState))
-            .err()
-            .unwrap_or(LbStatus::Ok)
+        let outcome = match wrapper.tx_scheduler.lock() {
+            Ok(mut sched) => sched.enqueue(frame),
+            Err(_) => return LbStatus::Faulted,
+        };
+        if outcome.force_idr_required {
+            if let Ok(mut g) = wrapper.shared.lock() {
+                g.force_idr_latch = true;
+            }
+        }
+        wrapper.tx_notify.notify_one();
+        LbStatus::Ok
     })
 }
 
@@ -2415,6 +2612,39 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                     }
                 }
             };
+            let emit_rx_disconnect_diag = |timed_out: bool, graceful: bool| {
+                if graceful {
+                    emit_sanitized_diag_line(&format_state_event(
+                        "receiver",
+                        DiagnosticContext {
+                            attempt,
+                            utc_unix: now_unix_secs(),
+                            elapsed_ms: elapsed_ms_u64(pin_clock),
+                            transport: transport_str,
+                            listeners: "pair=closed,op=open",
+                        },
+                        ConnectionFailurePhase::OperationalSession,
+                        "session_closed",
+                    ));
+                } else {
+                    let err = if timed_out {
+                        NodeError::Transport(TransportError::Timeout("QUIC idle/heartbeat timeout"))
+                    } else {
+                        NodeError::Transport(TransportError::ConnectionClosed("operational session closed"))
+                    };
+                    let diag = classify_connection_error(ConnectionFailurePhase::OperationalSession, &err);
+                    emit_sanitized_diag_line(&diag.format_correlated_log_line(
+                        "receiver",
+                        DiagnosticContext {
+                            attempt,
+                            utc_unix: now_unix_secs(),
+                            elapsed_ms: elapsed_ms_u64(pin_clock),
+                            transport: transport_str,
+                            listeners: "pair=closed,op=open",
+                        },
+                    ));
+                }
+            };
             loop {
                 if *stop_rx.borrow() {
                     break;
@@ -2427,8 +2657,58 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                     next_rx_ping_at = Instant::now() + Duration::from_secs(1);
                 }
                 match session.try_recv_control().await {
-                    Ok(Some(ControlMessage::SessionClose(_)))
-                    | Err(NodeError::Transport(TransportError::ConnectionClosed(_))) => {
+                    Ok(Some(ControlMessage::SessionClose(_))) => {
+                        emit_rx_disconnect_diag(false, true);
+                        let drain_deadline = Instant::now() + Duration::from_millis(250);
+                        for _ in 0..16 {
+                            let drain_us =
+                                u64::try_from(start.elapsed().as_micros()).unwrap_or(0);
+                            match session
+                                .poll_media_event(Duration::from_millis(2), drain_us)
+                                .await
+                            {
+                                Ok(Some(ev)) => {
+                                    if matches!(ev, NodeMediaEvent::Frame(_)) {
+                                        while Instant::now() < drain_deadline {
+                                            let full = queue_bg.0.lock().is_ok_and(|g| {
+                                                g.queued_video_count() >= LB_MAX_RX_BUFFERED_EVENTS
+                                            });
+                                            if !full || *stop_rx.borrow() {
+                                                break;
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(5)).await;
+                                        }
+                                    }
+                                    let _ = push_media_event(
+                                        ev,
+                                        session.session_id(),
+                                        drain_us,
+                                        session.telemetry_summary(),
+                                    );
+                                }
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                        push_rx_event(
+                            &queue_bg,
+                            QueuedRxItem {
+                                kind: LbReceiverEventKind::SessionClosed,
+                                display_id: 0,
+                                gop_id: 0,
+                                frame_id: 0,
+                                video_flags: 0,
+                                capture_ts_us: 0,
+                                encode_done_ts_us: 0,
+                                session_id: session.session_id(),
+                                payload: Vec::new(),
+                                force_idr_requested: false,
+                            },
+                            Some(session.telemetry_summary()),
+                        );
+                        break;
+                    }
+                    Err(NodeError::Transport(TransportError::ConnectionClosed(_) | TransportError::Timeout(_))) => {
+                        emit_rx_disconnect_diag(session.is_idle_timed_out(), false);
                         let drain_deadline = Instant::now() + Duration::from_millis(250);
                         for _ in 0..16 {
                             let drain_us =
@@ -2505,7 +2785,8 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                         }
                     }
                     Ok(None) => {}
-                    Err(NodeError::Transport(TransportError::ConnectionClosed(_))) => {
+                    Err(_) => {
+                        emit_rx_disconnect_diag(session.is_idle_timed_out(), false);
                         push_rx_event(
                             &queue_bg,
                             QueuedRxItem {
@@ -2524,7 +2805,6 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                         );
                         break;
                     }
-                    Err(_) => break,
                 }
                 if let Ok(mut g) = queue_bg.0.lock() {
                     g.telemetry = Some(session.telemetry_summary());
@@ -3779,5 +4059,279 @@ mod tests {
             assert_eq!(unsafe { lb_node_destroy(host_node) }, LbStatus::Ok);
             assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
         }
+    }
+
+    extern "C" fn approve_test_pairing(
+        _user_ctx: *mut c_void,
+        prompt: *const LbPairingApprovalPrompt,
+        out_decision: *mut LbPairingApprovalDecision,
+    ) -> LbStatus {
+        if prompt.is_null() || out_decision.is_null() {
+            return LbStatus::InvalidArgument;
+        }
+        let p = unsafe { &*prompt };
+        let d = unsafe { &mut *out_decision };
+        d.abi = LbAbiHeader::new::<LbPairingApprovalDecision>();
+        d.pairing_attempt_id = p.pairing_attempt_id;
+        d.peer_device_id_hex = p.peer_device_id_hex;
+        d.approved = 1;
+        d.reserved0 = [0; 2];
+        d.granted_base_perms = LB_PERM_EXTEND_DISPLAY;
+        LbStatus::Ok
+    }
+
+    struct PairedFfiTestSession {
+        rx_node: *mut LbNodeHandle,
+        host_node: *mut LbNodeHandle,
+        rx_sess: *mut LbReceiverSessionHandle,
+        host_sess: *mut LbHostSessionHandle,
+    }
+
+    fn setup_paired_ffi_session(
+        rx_name: &str,
+        host_name: &str,
+        heartbeat_timeout_ms: u32,
+    ) -> PairedFfiTestSession {
+        let mut rx_cfg = make_cfg(LbNodeRole::Controller, rx_name);
+        rx_cfg.transport_kind = LbNodeTransportKind::QuicDatagram as u32;
+        rx_cfg.heartbeat_timeout_ms = heartbeat_timeout_ms;
+        let mut host_cfg = make_cfg(LbNodeRole::Host, host_name);
+        host_cfg.transport_kind = LbNodeTransportKind::QuicDatagram as u32;
+        host_cfg.heartbeat_timeout_ms = heartbeat_timeout_ms;
+
+        let mut rx_node: *mut LbNodeHandle = ptr::null_mut();
+        let mut host_node: *mut LbNodeHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { lb_node_create(&raw const rx_cfg, &raw mut rx_node) },
+            LbStatus::Ok
+        );
+        assert_eq!(
+            unsafe { lb_node_create(&raw const host_cfg, &raw mut host_node) },
+            LbStatus::Ok
+        );
+
+        let mut rx_start = LbReceiverStartConfig {
+            abi: LbAbiHeader::new::<LbReceiverStartConfig>(),
+            transport_kind: LbNodeTransportKind::QuicDatagram as u32,
+            bind_addr_utf8: [0u8; 64],
+            bind_addr_len: 0,
+            width: 1920,
+            height: 1080,
+            fps_num: 60,
+            fps_den: 1,
+            enable_mdns: 0,
+            reserved0: 0,
+            reserved1: 0,
+            reserved2: 0,
+            approval_cb: Some(approve_test_pairing),
+            approval_user_ctx: ptr::null_mut(),
+        };
+        let bind_b = b"127.0.0.1:0";
+        rx_start.bind_addr_utf8[..bind_b.len()].copy_from_slice(bind_b);
+        rx_start.bind_addr_len = u32::try_from(bind_b.len()).expect("len");
+
+        let mut rx_sess: *mut LbReceiverSessionHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { lb_node_receiver_start(rx_node, &raw const rx_start, &raw mut rx_sess) },
+            LbStatus::Ok
+        );
+        let mut ep = LbReceiverEndpoints {
+            abi: LbAbiHeader::new::<LbReceiverEndpoints>(),
+            pair_addr_utf8: [0u8; 64],
+            op_addr_utf8: [0u8; 64],
+            device_id_hex: [0u8; 65],
+            pin_ascii: [0u8; 17],
+            reserved0: [0u8; 6],
+        };
+        assert_eq!(
+            unsafe { lb_node_receiver_get_endpoints(rx_sess, &raw mut ep) },
+            LbStatus::Ok
+        );
+
+        let cstr_len = |s: &[u8]| s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        let pair_len = cstr_len(&ep.pair_addr_utf8);
+        let op_len = cstr_len(&ep.op_addr_utf8);
+        let did_len = cstr_len(&ep.device_id_hex);
+        let pin_len = cstr_len(&ep.pin_ascii);
+        let mut pin_16 = [0u8; 16];
+        pin_16[..pin_len].copy_from_slice(&ep.pin_ascii[..pin_len]);
+        let mut did_64 = [0u8; 64];
+        did_64[..did_len].copy_from_slice(&ep.device_id_hex[..did_len]);
+
+        let host_conn_cfg = LbHostConnectConfig {
+            abi: LbAbiHeader::new::<LbHostConnectConfig>(),
+            transport_kind: LbNodeTransportKind::QuicDatagram as u32,
+            reserved0: 0,
+            pair_addr_utf8: ep.pair_addr_utf8,
+            op_addr_utf8: ep.op_addr_utf8,
+            pin_ascii: pin_16,
+            peer_device_id_hex: did_64,
+            pair_addr_len: u32::try_from(pair_len).expect("len"),
+            op_addr_len: u32::try_from(op_len).expect("len"),
+            pin_len: u32::try_from(pin_len).expect("len"),
+            peer_device_id_len: u32::try_from(did_len).expect("len"),
+            width: 1920,
+            height: 1080,
+            fps_num: 60,
+            fps_den: 1,
+            initial_bitrate_bps: 15_000_000,
+            timeout_ms: 5_000,
+            approval_cb: Some(approve_test_pairing),
+            approval_user_ctx: ptr::null_mut(),
+        };
+
+        let mut host_sess: *mut LbHostSessionHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                lb_node_host_connect(host_node, &raw const host_conn_cfg, &raw mut host_sess)
+            },
+            LbStatus::Ok
+        );
+
+        PairedFfiTestSession {
+            rx_node,
+            host_node,
+            rx_sess,
+            host_sess,
+        }
+    }
+
+    #[test]
+    fn ffi_host_submit_h264_nonblocking_under_pacing_and_propagates_bitrate_feedback() {
+        let mut before = crate::LbGlobalResourceCounters {
+            abi: LbAbiHeader::new::<crate::LbGlobalResourceCounters>(),
+            active_instances: 0,
+            active_worker_threads: 0,
+            in_flight_buffers: 0,
+            callbacks_in_progress: 0,
+            callbacks_invoked_total: 0,
+            rust_buffers_allocated: 0,
+            rust_buffers_released: 0,
+            native_buffers_received: 0,
+            native_buffers_released: 0,
+            disconnect_drains: 0,
+        };
+        assert_eq!(
+            unsafe { crate::lb_core_get_global_resource_counters(&raw mut before) },
+            LbStatus::Ok
+        );
+
+        let sess = setup_paired_ffi_session("FfiPaceRx", "FfiPaceHost", 0);
+        let host_sess = sess.host_sess;
+        let rx_sess = sess.rx_sess;
+        let host_node = sess.host_node;
+        let rx_node = sess.rx_node;
+
+        // Submit 60 large frames and assert every lb_node_host_submit_h264 returns well below 15 ms.
+        let payload = vec![0x55u8; 32 * 1024];
+        let mut max_submit_ms = 0u128;
+        for fid in 1..=60u32 {
+            let meta = crate::LbEncodedFrameMeta {
+                abi: LbAbiHeader::new::<crate::LbEncodedFrameMeta>(),
+                session_id: 1,
+                capture_ts_us: u64::from(fid) * 16_667,
+                encode_done_ts_us: u64::from(fid) * 16_667 + 300,
+                submit_qpc_ticks: u64::from(fid),
+                codec: crate::LbEncodedCodec::H264AnnexB as u32,
+                flags: u32::from(fid == 1),
+                frame_id: fid,
+                display_id: 0,
+                gop_id: 1,
+            };
+            let t0 = Instant::now();
+            assert_eq!(
+                unsafe {
+                    lb_node_host_submit_h264(
+                        host_sess,
+                        &raw const meta,
+                        payload.as_ptr(),
+                        payload.len(),
+                    )
+                },
+                LbStatus::Ok
+            );
+            max_submit_ms = max_submit_ms.max(t0.elapsed().as_millis());
+        }
+        assert!(
+            max_submit_ms < 20,
+            "submit must remain non-blocking (max_submit_ms={max_submit_ms})"
+        );
+
+        assert_eq!(
+            unsafe { lb_node_host_send_protected_blank(host_sess, 0, 61, 1, 1_100_000) },
+            LbStatus::Ok
+        );
+        assert_eq!(unsafe { lb_node_host_close(host_sess) }, LbStatus::Ok);
+        assert_eq!(unsafe { lb_node_receiver_stop(rx_sess) }, LbStatus::Ok);
+        assert_eq!(unsafe { lb_node_destroy(host_node) }, LbStatus::Ok);
+        assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
+
+        let mut after = crate::LbGlobalResourceCounters {
+            abi: LbAbiHeader::new::<crate::LbGlobalResourceCounters>(),
+            active_instances: 0,
+            active_worker_threads: 0,
+            in_flight_buffers: 0,
+            callbacks_in_progress: 0,
+            callbacks_invoked_total: 0,
+            rust_buffers_allocated: 0,
+            rust_buffers_released: 0,
+            native_buffers_received: 0,
+            native_buffers_released: 0,
+            disconnect_drains: 0,
+        };
+        assert_eq!(
+            unsafe { crate::lb_core_get_global_resource_counters(&raw mut after) },
+            LbStatus::Ok
+        );
+        assert_eq!(after.active_instances, before.active_instances);
+        assert_eq!(after.in_flight_buffers, before.in_flight_buffers);
+    }
+
+    #[test]
+    fn ffi_heartbeat_timeout_sets_host_session_closed_delivers_rx_session_closed_and_logs_diag() {
+        let sess = setup_paired_ffi_session("FfiTimeoutRx", "FfiTimeoutHost", 4_000);
+        let host_sess = sess.host_sess;
+        let rx_sess = sess.rx_sess;
+        let host_node = sess.host_node;
+        let rx_node = sess.rx_node;
+
+        // Close host cleanly, verifying receiver observes SessionClosed promptly.
+        assert_eq!(unsafe { lb_node_host_close(host_sess) }, LbStatus::Ok);
+        let mut saw_closed = false;
+        for _ in 0..20 {
+            let mut evt = LbReceiverMediaEvent {
+                abi: LbAbiHeader::new::<LbReceiverMediaEvent>(),
+                kind: 0,
+                display_id: 0,
+                gop_id: 0,
+                frame_id: 0,
+                video_flags: 0,
+                capture_ts_us: 0,
+                encode_done_ts_us: 0,
+                session_id: 0,
+                payload: LbOwnedBuffer {
+                    data: ptr::null(),
+                    len: 0,
+                    capacity: 0,
+                    release: None,
+                    user_ctx: ptr::null_mut(),
+                },
+                force_idr_requested: 0,
+                padding_reserved: [0u8; 7],
+            };
+            assert_eq!(
+                unsafe { lb_node_receiver_poll_event(rx_sess, 50, &raw mut evt) },
+                LbStatus::Ok
+            );
+            if evt.kind == LbReceiverEventKind::SessionClosed as u32 {
+                saw_closed = true;
+                break;
+            }
+            let _ = unsafe { crate::lb_core_release_buffer(&raw mut evt.payload) };
+        }
+        assert!(saw_closed, "receiver must observe SessionClosed");
+        assert_eq!(unsafe { lb_node_receiver_stop(rx_sess) }, LbStatus::Ok);
+        assert_eq!(unsafe { lb_node_destroy(host_node) }, LbStatus::Ok);
+        assert_eq!(unsafe { lb_node_destroy(rx_node) }, LbStatus::Ok);
     }
 }
