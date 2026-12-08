@@ -436,6 +436,6 @@ main()
             std::printf("[PASS] %s\n", tc.Name);
         }
     }
-    std::printf("[SUMMARY] WindowsMirrorSourceTests: passed=%d/%d failures=%d\n", passed, total, g_failures);
+    std::printf("Summary: %d tests run, %d assertion failures.\n", total, g_failures);
     return (g_failures == 0 && passed == total) ? 0 : 1;
 }
