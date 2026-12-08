@@ -1752,7 +1752,7 @@ pub unsafe extern "C" fn lb_node_host_submit_h264(
             mirror_source,
             payload,
         };
-        if !is_key && !wrapper.pacing_active.load(Ordering::Acquire) {
+        if !wrapper.pacing_active.load(Ordering::Acquire) {
             let wait_deadline = Instant::now() + Duration::from_millis(5);
             while Instant::now() < wait_deadline {
                 if wrapper.shared.lock().map_or(true, |g| g.session_closed)
@@ -1760,11 +1760,14 @@ pub unsafe extern "C" fn lb_node_host_submit_h264(
                 {
                     break;
                 }
-                let would_overflow = wrapper
-                    .tx_scheduler
-                    .lock()
-                    .is_ok_and(|s| s.would_overflow_interframe(frame.payload.len()));
-                if !would_overflow {
+                let should_wait = wrapper.tx_scheduler.lock().is_ok_and(|s| {
+                    if is_key {
+                        !s.is_empty()
+                    } else {
+                        s.would_overflow_interframe(frame.payload.len())
+                    }
+                });
+                if !should_wait {
                     break;
                 }
                 let observed_seq = wrapper.tx_slot_cv.0.lock().map_or(0, |s| *s);
