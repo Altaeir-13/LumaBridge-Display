@@ -4096,10 +4096,10 @@ mod tests {
         heartbeat_timeout_ms: u32,
     ) -> PairedFfiTestSession {
         let mut rx_cfg = make_cfg(LbNodeRole::Controller, rx_name);
-        rx_cfg.transport_kind = LbNodeTransportKind::QuicDatagram as u32;
+        rx_cfg.transport_kind = LbNodeTransportKind::TcpTls as u32;
         rx_cfg.heartbeat_timeout_ms = heartbeat_timeout_ms;
         let mut host_cfg = make_cfg(LbNodeRole::Host, host_name);
-        host_cfg.transport_kind = LbNodeTransportKind::QuicDatagram as u32;
+        host_cfg.transport_kind = LbNodeTransportKind::TcpTls as u32;
         host_cfg.heartbeat_timeout_ms = heartbeat_timeout_ms;
 
         let mut rx_node: *mut LbNodeHandle = ptr::null_mut();
@@ -4115,7 +4115,7 @@ mod tests {
 
         let mut rx_start = LbReceiverStartConfig {
             abi: LbAbiHeader::new::<LbReceiverStartConfig>(),
-            transport_kind: LbNodeTransportKind::QuicDatagram as u32,
+            transport_kind: LbNodeTransportKind::TcpTls as u32,
             bind_addr_utf8: [0u8; 64],
             bind_addr_len: 0,
             width: 1920,
@@ -4163,7 +4163,7 @@ mod tests {
 
         let host_conn_cfg = LbHostConnectConfig {
             abi: LbAbiHeader::new::<LbHostConnectConfig>(),
-            transport_kind: LbNodeTransportKind::QuicDatagram as u32,
+            transport_kind: LbNodeTransportKind::TcpTls as u32,
             reserved0: 0,
             pair_addr_utf8: ep.pair_addr_utf8,
             op_addr_utf8: ep.op_addr_utf8,
