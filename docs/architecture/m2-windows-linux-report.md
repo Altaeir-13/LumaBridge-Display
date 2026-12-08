@@ -1,7 +1,7 @@
 # Relatório Técnico e de Qualificação `M2` — Primeiro Fluxo Completo `Windows → Linux` (Extensão Real em LAN)
 
-> **Status da Milestone `M2`:** **`M2_FUNCTIONAL_SMOKE=PASS`**, **`M2_SUSTAINED_60S=PASS`** em validação física real `Windows 11 → Arch Linux` via Wi-Fi LAN (`0f8bfc6d198d72d19b1f074b31d579ec64557e6b`, Wayland + VA-API), com endurecimento subsequente de contabilização de quadros, telemetria e automação do harness. **`M2_COMPLETE = False`** até conclusão da campanha física final (Ethernet, X11, recuperação de conexão, `ProtectedBlank` completo, recursos e *rollback* administrativo).
-> **Estado Normativo Preservado:** `ADR-0004` permanece `Accepted`, `ADR-0005` permanece `Proposed`, `LBWP` permanece `Draft / v1.0-rc`, armazenamento seguro nativo permanece **não qualificado**, e auditoria criptográfica externa independente permanece **pendente**.
+> **Status da Milestone `M2`:** **`M2_COMPLETE = True`** (`9/9` etapas físicas e administrativas **`CERTIFIED_VALID`** sobre a árvore qualificada `5a9ffb4e5d22b17d84722b4d0fdca02c426d5168`, integrada em `origin/dev` via [PR #51](https://github.com/Altaeir-13/LumaBridge-Display/pull/51) / merge commit `8dadfc7178835d60f1b1c6da7212e63bb8c176f9` com equivalência exata de árvore Git `96ab3b982e785f9671b4b9a5bc65efed04cb9158`).
+> **Estado Normativo Preservado:** `ADR-0004` permanece `Accepted`, `ADR-0005` permanece `Proposed`, `LBWP` (`wire-protocol-v1.md`) permanece `Draft / v1.0-rc`, armazenamento seguro nativo permanece **não qualificado**, assinatura EV/WHQL de produção permanece **não qualificada**, combinações de hardware não testadas permanecem **não qualificadas**, e auditoria criptográfica externa independente permanece **pendente**. Conectividade USB-C futura segue rastreada na [Issue #52](https://github.com/Altaeir-13/LumaBridge-Display/issues/52).
 
 ---
 
@@ -131,13 +131,38 @@ Executada sobre a baseline integrada `0f8bfc6d198d72d19b1f074b31d579ec64557e6b` 
 
 ---
 
-## 4. Próxima Execução — Campanha Física Final (`M2_COMPLETE = False`)
+## 4. Campanha Física Final, Integração e Encerramento (`M2_COMPLETE = True`)
 
-Embora `M2_FUNCTIONAL_SMOKE=PASS` (`15 s`) e `M2_SUSTAINED_60S=PASS` (`60 s`) estejam comprovados em Wi-Fi 6 + Wayland + VA-API, a conclusão integral da `M2` (`M2_COMPLETE=True`) permanece condicionada à execução presencial dos 6 domínios da campanha final descritos em [`docs/setup/m2-windows-linux-lan-guide.md`](../setup/m2-windows-linux-lan-guide.md):
+### 4.1 Identidade Integrada e Artefatos Qualificados
+- **Commit qualificado fisicamente (`PR #51` HEAD):** `5a9ffb4e5d22b17d84722b4d0fdca02c426d5168`
+- **Commit de integração em `origin/dev` (merge commit do PR #51):** `8dadfc7178835d60f1b1c6da7212e63bb8c176f9`
+- **Equivalência exata de árvore Git:** `5a9ffb4^{tree} == 8dadfc7^{tree} == 96ab3b982e785f9671b4b9a5bc65efed04cb9158` (`git diff 5a9ffb4..8dadfc7` vazio), preservando integralmente a validade das etapas físicas `01–08`.
+- **Binários Windows Release (`win-5a9ffb4`):**
+  - `lumabridge-host-ffi-poc.exe`: SHA-256 `ca4a4b551ac8a38d9ceda74eedd9de10e8bbc6a1f2c1e6345ca10017553608c0`
+  - `lumabridge_ffi.dll`: SHA-256 `6f94232b6f8ce0ca8be4bf863c6e8cc0efdd818b3abcb6e5557fb20787d1d3e0`
+- **Snapshot original do driver (`m2-driver-snapshot-initial.json`):** SHA-256 `3F92D510C2E2AF4B8E9F9347F592DC5FA4B7FB56D454F0BA9AA78468AAA747FD` (preservado inalterado).
+- **CI pós-merge em `dev` (`8dadfc7178835d60f1b1c6da7212e63bb8c176f9`):**
+  - `Linux Repository Hygiene & Governance`: run [`48135913546`](https://github.com/Altaeir-13/LumaBridge-Display/actions/runs/48135913546) (`success`)
+  - `Windows Non-Admin CI`: run [`48135913389`](https://github.com/Altaeir-13/LumaBridge-Display/actions/runs/48135913389) (`success`)
+  - `M2 Linux Receiver & Real H264 E2E CI`: run [`48135913984`](https://github.com/Altaeir-13/LumaBridge-Display/actions/runs/48135913984) (`success`)
+  - `M1.1 FFI & Cross-Target PoC CI` (Linux Rust/Android + Windows Rust/MSVC): run [`48135913441`](https://github.com/Altaeir-13/LumaBridge-Display/actions/runs/48135913441)
 
-1. **Ethernet LAN (`15 s` + `60 s` em `-Mode Qualification`)**
-2. **Sessão `X11` nativa (`60 s`, VA-API sem `--allow-sw-fallback`, overlay `F12`)**
-3. **Recuperação de conexão e resiliência (`tc netem`, queda limpa e abrupta, `ForceIdr`)**
-4. **Proteção de conteúdo (`ProtectedBlank` em sessão ativa, zero reapresentação de conteúdo pré-blank)**
-5. **Utilização de recursos (`CPU`, `RAM`, `VRAM`, handles e `leaked_bufs == 0`)**
-6. **Rollback administrativo completo (`03-Rollback-M2VirtualMonitor.ps1` e remoção verificada de regras temporárias)**
+### 4.2 Matriz Completa de Certificação Física e Administrativa (`9/9 CERTIFIED_VALID`)
+
+| Etapa | Correlation ID | Modalidade / Cenário | Enc / Dec / Pres (Quadros) | Resultado |
+|---|---|---|---|---|
+| `01-wifi-15s-reverify` | `m2-01wifi15s-u20261208142921t1` | Wi-Fi LAN 15s (Wayland + VA-API, NVENC GPU-only) | `902` / `900` / `900` | `CERTIFIED_VALID` |
+| `02-wifi-60s-reverify` | `m2-02wifi60s-u20261208143000t1` | Wi-Fi LAN 60s sustentado (Wayland + VA-API) | `3549` / `3546` / `3546` | `CERTIFIED_VALID` |
+| `03-eth-15s` | `m2-03eth15s-u20261208172905t1` | Ethernet RJ45 P2P `1 Gbps Full-Duplex` (`10.77.77.1` ↔ `10.77.77.2`, 15s) | `885` / `880` / `880` | `CERTIFIED_VALID` |
+| `04-eth-60s` | `m2-04eth60s-u20261208172945t1` | Ethernet RJ45 P2P `1 Gbps Full-Duplex` (60s sustentado) | `3555` / `3553` / `3553` | `CERTIFIED_VALID` |
+| `05-x11-60s` | `m2-05x1160s-u20261208180356t1` | Sessão X11 nativa (`Xorg :2 vt7`, VA-API, zero fallback SW, 60s) | `3556` / `3556` / `3556` | `CERTIFIED_VALID` |
+| `06-netem-gop-recovery` | `m2-06netem60s-u20261208142755t1` | `tc netem` em `lb_ifb0` (`6ms/3ms/2%`), bitrate dinâmico + `ForceIdr` | `3567` / `2965` / `2965` | `CERTIFIED_VALID` |
+| `07-disconnect-reconnect` | `m2-07disconn-u20261208152152t1-rc` | Queda UDP `42422` via `nftables` (`transport_timeout` > 8s) + reconexão | `849` / `847` / `847` | `CERTIFIED_VALID` |
+| `08-active-protected-blank` | `m2-08blank30s-u20261208143124t1` | `ProtectedBlank` em sessão ativa + recuperação visual pós-blank por IDR | `1730` / `1615` / `1615` | `CERTIFIED_VALID` |
+| `09-admin-rollback-verify` | `m2-09rollback-u20261208step09t3` | Rollback administrativo exato contra snapshot `3F92D510...` (`v3`) | `N/A` (Admin) | `CERTIFIED_VALID` |
+
+### 4.3 Achados de Auditoria Independente e Limpeza Pós-Campanha
+- **Expiração tardia de regra `firewalld` em `03-eth-15s` / `04-eth-60s` (achado não bloqueante):** regras pré-existentes de tentativas anteriores (`owns_pair=0`, TTL `300 s`) permaneceram ativas brevemente durante as execuções e expiraram integralmente, verificadas ausentes em inspeção `root` (`firewall-cmd --list-rich-rules`) e não privilegiada.
+- **Renumeração volátil GDI em Windows no `Step 09` (`\\.\DISPLAY1` → `\\.\DISPLAY7`):** após múltiplos reinícios PnP na campanha, o Windows renumerou a saída física `NVIDIA GeForce RTX 3060 Ti` (`1920×1080`, primária, `ScreenCount=1`) para `\\.\DISPLAY7`. A verificação `03-Rollback-M2VirtualMonitor-v3.ps1` confirmou por `EnumDisplayDevices` que `LumaBridge Indirect Display Adapter` está desanexado (`Flags=0x0`), `NamedPipePresent=false`, `EnableVirtualMonitor=1`, `EnableFrameExtraction=0`, `PnpStatus=OK` (`ProblemCode=0`), `ExactRollbackVerified=true` e `FullRollbackComplete=true`.
+- **Limpeza completa e revogação de credenciais:** tarefa `LumaBridge-M2-WatchQueue-Supervisor` removida; interface `Ethernet` restaurada a DHCP (`Wi-Fi` preservada); pacotes temporários X11 removidos e sessão nativa `Hyprland` (`Id=2`, Wayland) restaurada; regras `sudoers`, helper `/usr/local/libexec/lumabridge-m2-priv-helper`, `nftables`, `tc netem` e `lb_ifb0` removidos e verificados ausentes; chave SSH dedicada da campanha (`lumabridge-m2-orchestrator`) revogada no Linux e removida localmente com rejeição confirmada (`rc=255`).
+- **Escopo futuro não-M2:** suporte futuro a conectividade USB-C permanece registrado separadamente na [Issue #52](https://github.com/Altaeir-13/LumaBridge-Display/issues/52) (`M9 - Optimization and Release Candidate`).
