@@ -255,6 +255,7 @@ try {
             'windows\host\main.cpp', 'windows\host\FrameConsumer.cpp',
             'windows\host\NvencH264Encoder.cpp', 'windows\host\MfHardwareVideoEncoder.cpp',
             'windows\host\VideoEncoderFactory.cpp', 'windows\host\H264BitstreamValidator.cpp',
+            'windows\host\WindowsMirrorSource.cpp',
             'windows\host\FfiPocAdapter.cpp', 'windows\host\M2LanStreamer.cpp',
             ("/Fo{0}\" -f $outDir), ("/Fd{0}\" -f $outDir), ("/Fe:{0}" -f $hostPocExe),
             '/link', $dllLib, 'd3d11.lib', 'dxgi.lib', 'advapi32.lib', 'user32.lib', 'gdi32.lib',
@@ -291,6 +292,7 @@ try {
         'windows\host\main.cpp', 'windows\host\FrameConsumer.cpp',
         'windows\host\NvencH264Encoder.cpp', 'windows\host\MfHardwareVideoEncoder.cpp',
         'windows\host\VideoEncoderFactory.cpp', 'windows\host\H264BitstreamValidator.cpp',
+        'windows\host\WindowsMirrorSource.cpp',
         ("/Fo{0}\" -f $stdDir), ("/Fd{0}\" -f $stdDir), ("/Fe:{0}" -f $stdHostExe),
         '/link', 'd3d11.lib', 'dxgi.lib', 'advapi32.lib', 'user32.lib', 'gdi32.lib',
         'mfplat.lib', 'mfuuid.lib', 'wmcodecdspuuid.lib', 'ole32.lib', 'psapi.lib'
