@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 
 #include "FrameConsumer.h"
+#include "VideoEncoderTypes.h"
 #include "third_party/nvenc/nvEncodeAPI.h"
 
 #include <cstddef>
@@ -16,13 +17,6 @@
 #include <vector>
 
 namespace lumabridge::host {
-
-enum class NvencColorConversionMode : uint32_t
-{
-    Auto = 0U,
-    DirectArgb = 1U,
-    GpuVideoProcessorNv12 = 2U,
-};
 
 struct NvencEncoderConfig
 {

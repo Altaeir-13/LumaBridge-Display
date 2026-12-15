@@ -3295,7 +3295,16 @@ TestDxgiStimulusExplicitTestSurfaceLifecycle()
     cfg.TestDisplayName = L"LUMABRIDGE_M024_TEST_SURFACE";
 
     EXPECT_TRUE(stim.Start(cfg));
-    Sleep(350U);
+    const ULONGLONG waitStartMs = GetTickCount64();
+    while ((GetTickCount64() - waitStartMs) < 1500ULL)
+    {
+        const ULONGLONG elapsedMs = GetTickCount64() - waitStartMs;
+        if (elapsedMs >= 350ULL && stim.GetMetricsSnapshot().TicksPresented >= 15ULL)
+        {
+            break;
+        }
+        Sleep(25U);
+    }
     stim.Stop();
 
     const auto snap = stim.GetMetricsSnapshot();

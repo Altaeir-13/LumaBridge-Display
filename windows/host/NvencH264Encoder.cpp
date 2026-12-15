@@ -1002,6 +1002,23 @@ NvencH264Encoder::EncodeGpuTexture(
         return removedReason;
     }
 
+    // Reject cross-adapter textures deterministically so NVENC never attempts cross-device access.
+    Microsoft::WRL::ComPtr<ID3D11Device> srcDevice;
+    sourceGpuTexture->GetDevice(&srcDevice);
+    if (srcDevice != nullptr && srcDevice.Get() != m_d3dDevice.Get())
+    {
+        AdapterIdentity encAdapter{};
+        AdapterIdentity srcAdapter{};
+        if (SUCCEEDED(QueryDeviceAdapterIdentity(m_d3dDevice.Get(), encAdapter)) &&
+            SUCCEEDED(QueryDeviceAdapterIdentity(srcDevice.Get(), srcAdapter)) &&
+            !AreLuidsEqual(encAdapter.AdapterLuid, srcAdapter.AdapterLuid))
+        {
+            ++m_metrics.NvencDroppedFrames;
+            m_metrics.LastHResult = DXGI_ERROR_UNSUPPORTED;
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+    }
+
     D3D11_TEXTURE2D_DESC srcDesc{};
     sourceGpuTexture->GetDesc(&srcDesc);
     if (!IsSupportedSourceDxgiFormat(srcDesc.Format))
