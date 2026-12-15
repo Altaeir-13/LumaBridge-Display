@@ -744,6 +744,7 @@ mod tests {
 
     #[test]
     fn uniffi_session_roundtrip() {
+        let _counter_guard = crate::tests::lock_global_resource_counters_for_test();
         assert_eq!(ffi_poc_abi_version_string(), "1.0");
         assert_eq!(ffi_node_protocol_version(), "1.0");
         let session = FfiPocSession::new(8, 1024).expect("create");
