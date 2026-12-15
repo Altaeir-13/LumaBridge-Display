@@ -337,7 +337,7 @@ TestTelemetryHonestySeparatesHardwareGpuOnlyZeroCopyAndFallbackFlags()
 }
 
 bool
-RunRealGpuTests()
+RunRealGpuTests(uint32_t soakFrames)
 {
     static constexpr const char* kTestName = "RealGpuMfHardwareEncoder";
     std::printf("[INFO] Running real-GPU MF Hardware MFT validation...\n");
@@ -392,7 +392,7 @@ RunRealGpuTests()
     constexpr uint32_t kWidth = 1920U;
     constexpr uint32_t kHeight = 1080U;
     constexpr uint32_t kFps = 60U;
-    constexpr uint32_t kFrames = 60U;
+    const uint32_t kFrames = (soakFrames >= 60U) ? soakFrames : 60U;
 
     VideoEncoderConfig cfg{};
     cfg.Width = kWidth;
@@ -437,12 +437,13 @@ RunRealGpuTests()
         const FLOAT color[4] = {0.15f + 0.6f * t, 0.35f, 0.85f - 0.5f * t, 1.0f};
         context->ClearRenderTargetView(rtv.Get(), color);
 
-        if (i == 20U)
+        if (i == (kFrames / 3U))
         {
             ASSERT_TRUE(SUCCEEDED(encoder->SetTargetBitrateBps(8000000U)));
         }
-        if (i == 40U)
+        if (i == ((kFrames * 2U) / 3U))
         {
+            ASSERT_TRUE(SUCCEEDED(encoder->SetTargetBitrateBps(12000000U)));
             encoder->RequestForceIdr();
         }
 
@@ -463,7 +464,10 @@ RunRealGpuTests()
         }
     }
 
-    Sleep(60);
+    if (auto* mfEncPtr = dynamic_cast<MfHardwareVideoEncoder*>(encoder.get()))
+    {
+        (void)mfEncPtr->FlushAndDrain(250U);
+    }
     EncodedFramePacket tailPkt{};
     while (encoder->TryPopEncodedFrame(tailPkt))
     {
@@ -479,26 +483,38 @@ RunRealGpuTests()
     encoder->Shutdown();
 
     std::printf(
-        "[GPU-MFHW-H264] adapter=\"%s\" vendor=0x%04X encoded=%llu keys=%llu decoded=%llu idr=%llu encAvgUs=%llu encP95Us=%llu hw=%u gpuOnly=%u zeroCopy=%u swFallback=%u\n",
+        "[GPU-MFHW-H264] adapter=\"%s\" vendor=0x%04X luidMatch=%u hwUrl=%u d3d11Aware=%u encoded=%llu/%u keys=%llu decoded=%llu idr=%llu "
+        "fps=%.2f obsBps=%llu qPeak=%llu qDrops=%llu encAvgUs=%llu encP50Us=%llu encP95Us=%llu encP99Us=%llu hw=%u gpuOnly=%u zeroCopy=%u swFallback=%u\n",
         encSnap.Adapter.Description.c_str(),
         encSnap.Adapter.VendorId,
+        encSnap.AdapterLuidMatched ? 1U : 0U,
+        encSnap.HardwareUrlPresent ? 1U : 0U,
+        encSnap.D3d11AwareVerified ? 1U : 0U,
         static_cast<unsigned long long>(encSnap.FramesEncoded),
+        kFrames,
         static_cast<unsigned long long>(encSnap.KeyFramesEncoded),
         static_cast<unsigned long long>(decSummary.FramesDecoded),
         static_cast<unsigned long long>(decSummary.IdrCount),
+        encSnap.EncoderOutputFps,
+        static_cast<unsigned long long>(encSnap.ObservedBitrateBps),
+        static_cast<unsigned long long>(encSnap.EncodedQueuePeakDepth),
+        static_cast<unsigned long long>(encSnap.EncodedQueueDrops),
         static_cast<unsigned long long>(encSnap.EncodeLatencyUs.AvgUs),
+        static_cast<unsigned long long>(encSnap.EncodeLatencyUs.P50Us),
         static_cast<unsigned long long>(encSnap.EncodeLatencyUs.P95Us),
+        static_cast<unsigned long long>(encSnap.EncodeLatencyUs.P99Us),
         encSnap.HardwareEncoded ? 1U : 0U,
         encSnap.GpuOnlyTransfer ? 1U : 0U,
         encSnap.ZeroCopyInput ? 1U : 0U,
         encSnap.SoftwareFallbackUsed ? 1U : 0U);
 
     ASSERT_TRUE(encSnap.HardwareEncoded);
+    ASSERT_TRUE(encSnap.HardwareUrlPresent || encSnap.D3d11AwareVerified);
     ASSERT_TRUE(encSnap.GpuOnlyTransfer);
     ASSERT_TRUE(!encSnap.ZeroCopyInput);
     ASSERT_TRUE(!encSnap.SoftwareFallbackUsed);
-    ASSERT_TRUE(encSnap.FramesEncoded >= 56ULL);
-    ASSERT_TRUE(encSnap.DynamicBitrateChangesSucceeded >= 1ULL);
+    ASSERT_TRUE(encSnap.FramesEncoded >= (kFrames - 2U));
+    ASSERT_TRUE(encSnap.DynamicBitrateChangesSucceeded >= 2ULL);
     ASSERT_TRUE(decSummary.Passed);
     ASSERT_TRUE(decSummary.IdrCount >= 2ULL);
     ASSERT_TRUE(decSummary.DecodeFailures == 0ULL);
@@ -569,11 +585,16 @@ main(int argc, char* argv[])
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     bool runGpu = false;
+    uint32_t soakFrames = 60U;
     for (int i = 1; i < argc; ++i)
     {
         if (std::strcmp(argv[i], "--run-gpu-tests") == 0)
         {
             runGpu = true;
+        }
+        else if (std::strcmp(argv[i], "--soak-frames") == 0 && (i + 1) < argc)
+        {
+            soakFrames = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         }
     }
 
@@ -619,7 +640,7 @@ main(int argc, char* argv[])
 
     if (runGpu)
     {
-        if (RunRealGpuTests())
+        if (RunRealGpuTests(soakFrames))
         {
             std::printf("[PASS] RealGpuMfHardwareEncoder\n");
         }

@@ -16,7 +16,9 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -54,6 +56,8 @@ struct MfHardwareEncoderCapabilityProbe
 /// Probes Media Foundation Hardware MFTs matching the adapter LUID of `device`.
 MfHardwareEncoderCapabilityProbe ProbeMfHardwareEncoderCapabilities(ID3D11Device* device) noexcept;
 
+class MfAsyncEventCallback;
+
 /// Hardware video encoder using Windows Media Foundation Hardware MFT (`MFTEnumEx` + `IMFDXGIDeviceManager`).
 /// Supports AMD (AMF MFT), Intel (QSV/oneVPL MFT), Qualcomm, and NVIDIA (NVENC MFT) without vendor SDK coupling.
 class MfHardwareVideoEncoder final : public IVideoEncoder
@@ -81,6 +85,7 @@ public:
         uint64_t qpcFrequency) noexcept override;
 
     bool TryPopEncodedFrame(EncodedFramePacket& outPacket) noexcept override;
+    HRESULT FlushAndDrain(uint32_t timeoutMs = 250U) noexcept;
     void RequestForceIdr() noexcept override;
     HRESULT SetTargetBitrateBps(uint32_t targetBitrateBps) noexcept override;
     EncoderBackendKind GetBackendKind() const noexcept override;
@@ -118,7 +123,7 @@ private:
         bool& outUsedCrossAdapterStaging) noexcept;
 
     HRESULT ConfigureMftMediaTypesAndCodecApi() noexcept;
-    HRESULT DrainMftEvents(DWORD waitTimeoutMs, bool expectNeedInput) noexcept;
+    HRESULT DrainMftEvents(DWORD waitTimeoutMs, bool expectNeedInput, bool waitForOutput = false) noexcept;
     HRESULT PullOutputSampleAndEnqueue(const PendingInputMetadata& meta) noexcept;
     void ReleaseResourcesLocked() noexcept;
 
@@ -161,6 +166,15 @@ private:
     uint32_t m_stagingWidth{0U};
     uint32_t m_stagingHeight{0U};
     DXGI_FORMAT m_stagingFormat{DXGI_FORMAT_UNKNOWN};
+
+    HANDLE m_asyncEventHandle{nullptr};
+    std::atomic<bool> m_shuttingDown{false};
+    std::mutex m_asyncEventMutex{};
+    std::condition_variable m_asyncEventCv{};
+    std::deque<Microsoft::WRL::ComPtr<IMFMediaEvent>> m_asyncEventQueue{};
+    bool m_asyncGetEventPending{false};
+    Microsoft::WRL::ComPtr<IMFAsyncCallback> m_asyncCallback{};
+    friend class MfAsyncEventCallback;
 
     std::deque<PendingInputMetadata> m_pendingInputs{};
     EncodedFrameQueue m_encodedQueue{};

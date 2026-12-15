@@ -233,6 +233,9 @@ struct VideoEncoderMetricsSnapshot
     bool ZeroCopyInput{false};
     bool CrossAdapterStagingUsed{false};
     bool SoftwareFallbackUsed{false};
+    bool AdapterLuidMatched{false};
+    bool HardwareUrlPresent{false};
+    bool D3d11AwareVerified{false};
 
     bool Initialized{false};
     bool DeviceRemovedOrReset{false};

@@ -118,8 +118,40 @@ ContainsCaseInsensitive(const std::string& haystack, const char* needle) noexcep
 }
 
 bool
+IsKnownSoftwareEncoderName(const std::string& name) noexcept
+{
+    return ContainsCaseInsensitive(name, "microsoft h264 video encoder") ||
+           ContainsCaseInsensitive(name, "microsoft h265") ||
+           ContainsCaseInsensitive(name, "microsoft hevc") ||
+           ContainsCaseInsensitive(name, "software");
+}
+
+bool
+TryGetHardwareUrlPresent(IMFActivate* activate) noexcept
+{
+    if (activate == nullptr)
+    {
+        return false;
+    }
+    WCHAR* hwUrl = nullptr;
+    UINT32 cch = 0U;
+    if (SUCCEEDED(activate->GetAllocatedString(MFT_ENUM_HARDWARE_URL_Attribute, &hwUrl, &cch)) &&
+        hwUrl != nullptr)
+    {
+        const bool nonEmpty = (cch > 0U && hwUrl[0] != L'\0');
+        CoTaskMemFree(hwUrl);
+        return nonEmpty;
+    }
+    return false;
+}
+
+bool
 VendorMatchesFriendlyName(uint32_t vendorId, const std::string& name) noexcept
 {
+    if (IsKnownSoftwareEncoderName(name))
+    {
+        return false;
+    }
     if (vendorId == 0x10DEU)
     {
         return ContainsCaseInsensitive(name, "nvidia");
@@ -142,11 +174,15 @@ FindMatchingHardwareEncoderActivate(
     bool requireSameLuid,
     Microsoft::WRL::ComPtr<IMFActivate>& outActivate,
     std::string& outFriendlyName,
+    bool& outLuidMatched,
+    bool& outHardwareUrlPresent,
     std::string& outReason
     ) noexcept
 {
     outActivate.Reset();
     outFriendlyName.clear();
+    outLuidMatched = false;
+    outHardwareUrlPresent = false;
     outReason.clear();
 
     if (targetAdapter.IsSoftware)
@@ -160,7 +196,7 @@ FindMatchingHardwareEncoderActivate(
     outputType.guidSubtype = (codec == VideoCodec::Hevc) ? MFVideoFormat_HEVC : MFVideoFormat_H264;
 
     // Pass 1: Strict MFT_ENUM_FLAG_HARDWARE with exact MFT_ENUM_ADAPTER_LUID match (AMD/Intel/Qualcomm HW MFTs).
-    // Pass 2: Vendor/DX12 MFT_ENUM_FLAG_ASYNCMFT (excluding SYNCMFT software MFTs) for drivers like NVIDIA
+    // Pass 2: Vendor/DX12 MFT_ENUM_FLAG_ASYNCMFT (excluding known software MFTs) for drivers like NVIDIA
     // that register as ASYNCMFT without MFT_ENUM_FLAG_HARDWARE or MFT_ENUM_ADAPTER_LUID.
     const UINT32 passFlags[2] = {
         MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
@@ -189,8 +225,10 @@ FindMatchingHardwareEncoderActivate(
 
         Microsoft::WRL::ComPtr<IMFActivate> vendorOrDx12Candidate;
         std::string vendorOrDx12Name;
+        bool vendorOrDx12HwUrl = false;
         Microsoft::WRL::ComPtr<IMFActivate> fallbackCandidate;
         std::string fallbackName;
+        bool fallbackHwUrl = false;
 
         for (UINT32 i = 0U; i < count; ++i)
         {
@@ -198,21 +236,29 @@ FindMatchingHardwareEncoderActivate(
             {
                 continue;
             }
+            const std::string name = GetActivateFriendlyName(activates[i]);
+            if (IsKnownSoftwareEncoderName(name))
+            {
+                continue;
+            }
             LUID mftLuid{0, 0};
             const bool hasLuid = TryGetActivateAdapterLuid(activates[i], mftLuid);
-            const std::string name = GetActivateFriendlyName(activates[i]);
+            const bool hasHwUrl = TryGetHardwareUrlPresent(activates[i]);
             if (hasLuid)
             {
                 if (AreLuidsEqual(mftLuid, targetAdapter.AdapterLuid))
                 {
                     outActivate = activates[i];
                     outFriendlyName = name;
+                    outLuidMatched = true;
+                    outHardwareUrlPresent = hasHwUrl;
                     break;
                 }
                 if (!requireSameLuid && fallbackCandidate == nullptr)
                 {
                     fallbackCandidate = activates[i];
                     fallbackName = name;
+                    fallbackHwUrl = hasHwUrl;
                 }
                 continue;
             }
@@ -223,6 +269,7 @@ FindMatchingHardwareEncoderActivate(
                 {
                     vendorOrDx12Candidate = activates[i];
                     vendorOrDx12Name = name;
+                    vendorOrDx12HwUrl = hasHwUrl;
                 }
             }
         }
@@ -244,12 +291,16 @@ FindMatchingHardwareEncoderActivate(
         {
             outActivate = vendorOrDx12Candidate;
             outFriendlyName = vendorOrDx12Name;
+            outLuidMatched = false;
+            outHardwareUrlPresent = vendorOrDx12HwUrl;
             return S_OK;
         }
         if (!requireSameLuid && fallbackCandidate != nullptr)
         {
             outActivate = fallbackCandidate;
             outFriendlyName = fallbackName;
+            outLuidMatched = false;
+            outHardwareUrlPresent = fallbackHwUrl;
             return S_OK;
         }
     }
@@ -354,12 +405,16 @@ ProbeMfHardwareEncoderCapabilities(ID3D11Device* device) noexcept
     }
 
     Microsoft::WRL::ComPtr<IMFActivate> act;
+    bool luidMatched = false;
+    bool hwUrlPresent = false;
     if (SUCCEEDED(FindMatchingHardwareEncoderActivate(
             VideoCodec::H264,
             adapter,
             true,
             act,
             probe.H264FriendlyName,
+            luidMatched,
+            hwUrlPresent,
             probe.H264UnavailabilityReason)))
     {
         probe.H264Available = true;
@@ -372,6 +427,8 @@ ProbeMfHardwareEncoderCapabilities(ID3D11Device* device) noexcept
             true,
             act,
             probe.HevcFriendlyName,
+            luidMatched,
+            hwUrlPresent,
             probe.HevcUnavailabilityReason)))
     {
         probe.HevcAvailable = true;
@@ -466,6 +523,8 @@ MfHardwareVideoEncoder::Initialize(
 
     Microsoft::WRL::ComPtr<IMFActivate> activate;
     std::string friendlyName;
+    bool luidMatched = false;
+    bool hwUrlPresent = false;
     std::string reason;
     const bool requireSameLuid = true;
     hr = FindMatchingHardwareEncoderActivate(
@@ -474,6 +533,8 @@ MfHardwareVideoEncoder::Initialize(
         requireSameLuid,
         activate,
         friendlyName,
+        luidMatched,
+        hwUrlPresent,
         reason);
     if (FAILED(hr) || activate == nullptr)
     {
@@ -481,6 +542,8 @@ MfHardwareVideoEncoder::Initialize(
         m_metrics.LastHResult = FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
         return m_metrics.LastHResult;
     }
+    m_metrics.AdapterLuidMatched = luidMatched;
+    m_metrics.HardwareUrlPresent = hwUrlPresent;
 
     hr = activate->ActivateObject(IID_PPV_ARGS(&m_mft));
     if (FAILED(hr) || m_mft == nullptr)
@@ -490,10 +553,15 @@ MfHardwareVideoEncoder::Initialize(
         return m_metrics.LastHResult;
     }
 
-    // Unlock async hardware MFTs before configuring streams or media types.
+    // Unlock async hardware MFTs and verify D3D11 hardware capability before configuring streams.
     Microsoft::WRL::ComPtr<IMFAttributes> mftAttrs;
     if (SUCCEEDED(m_mft->GetAttributes(&mftAttrs)) && mftAttrs != nullptr)
     {
+        UINT32 d3d11Aware = 0U;
+        if (SUCCEEDED(mftAttrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11Aware)) && d3d11Aware != 0U)
+        {
+            m_metrics.D3d11AwareVerified = true;
+        }
         UINT32 isAsync = 0U;
         if (SUCCEEDED(mftAttrs->GetUINT32(MF_TRANSFORM_ASYNC, &isAsync)) && isAsync != 0U)
         {
@@ -507,6 +575,13 @@ MfHardwareVideoEncoder::Initialize(
             m_isAsyncMft = true;
             (void)m_mft.As(&m_eventGen);
         }
+    }
+    if (m_config.FallbackPolicy != EncoderFallbackPolicy::AllowSoftwareDiagnostic &&
+        !m_metrics.HardwareUrlPresent && !m_metrics.D3d11AwareVerified)
+    {
+        ReleaseResourcesLocked();
+        m_metrics.LastHResult = DXGI_ERROR_UNSUPPORTED;
+        return DXGI_ERROR_UNSUPPORTED;
     }
 
     hr = MFCreateDXGIDeviceManager(&m_dxgiResetToken, &m_dxgiManager);
@@ -1260,84 +1335,169 @@ MfHardwareVideoEncoder::PullOutputSampleAndEnqueue(const PendingInputMetadata& m
     return S_OK;
 }
 
+class MfAsyncEventCallback final : public IMFAsyncCallback
+{
+public:
+    explicit MfAsyncEventCallback(MfHardwareVideoEncoder* owner) noexcept
+        : m_owner(owner)
+    {
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override
+    {
+        if (ppv == nullptr)
+        {
+            return E_POINTER;
+        }
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFAsyncCallback))
+        {
+            *ppv = static_cast<IMFAsyncCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override
+    {
+        return static_cast<ULONG>(m_refCount.fetch_add(1U, std::memory_order_relaxed) + 1U);
+    }
+
+    STDMETHODIMP_(ULONG) Release() override
+    {
+        const uint32_t next = m_refCount.fetch_sub(1U, std::memory_order_acq_rel) - 1U;
+        if (next == 0U)
+        {
+            delete this;
+        }
+        return static_cast<ULONG>(next);
+    }
+
+    STDMETHODIMP GetParameters(DWORD* pdwFlags, DWORD* pdwQueue) override
+    {
+        if (pdwFlags != nullptr)
+        {
+            *pdwFlags = 0U;
+        }
+        if (pdwQueue != nullptr)
+        {
+            *pdwQueue = MFASYNC_CALLBACK_QUEUE_MULTITHREADED;
+        }
+        return S_OK;
+    }
+
+    void DetachOwner() noexcept
+    {
+        std::lock_guard<std::mutex> lock(m_ownerMutex);
+        m_owner = nullptr;
+    }
+
+    STDMETHODIMP Invoke(IMFAsyncResult* pAsyncResult) override
+    {
+        std::lock_guard<std::mutex> lock(m_ownerMutex);
+        if (m_owner == nullptr || m_owner->m_shuttingDown.load(std::memory_order_acquire))
+        {
+            return S_OK;
+        }
+        Microsoft::WRL::ComPtr<IMFMediaEventGenerator> gen = m_owner->m_eventGen;
+        if (gen == nullptr)
+        {
+            return S_OK;
+        }
+        Microsoft::WRL::ComPtr<IMFMediaEvent> evt;
+        const HRESULT hr = gen->EndGetEvent(pAsyncResult, &evt);
+        if (SUCCEEDED(hr) && evt != nullptr)
+        {
+            {
+                std::lock_guard<std::mutex> evLock(m_owner->m_asyncEventMutex);
+                m_owner->m_asyncEventQueue.push_back(evt);
+                m_owner->m_asyncGetEventPending = false;
+            }
+            m_owner->m_asyncEventCv.notify_all();
+            if (!m_owner->m_shuttingDown.load(std::memory_order_acquire))
+            {
+                std::lock_guard<std::mutex> evLock(m_owner->m_asyncEventMutex);
+                if (!m_owner->m_asyncGetEventPending)
+                {
+                    if (SUCCEEDED(gen->BeginGetEvent(this, nullptr)))
+                    {
+                        m_owner->m_asyncGetEventPending = true;
+                    }
+                }
+            }
+        }
+        else
+        {
+            std::lock_guard<std::mutex> evLock(m_owner->m_asyncEventMutex);
+            m_owner->m_asyncGetEventPending = false;
+            m_owner->m_asyncEventCv.notify_all();
+        }
+        return S_OK;
+    }
+
+private:
+    std::atomic<uint32_t> m_refCount{1U};
+    std::mutex m_ownerMutex{};
+    MfHardwareVideoEncoder* m_owner{nullptr};
+};
+
 HRESULT
-MfHardwareVideoEncoder::DrainMftEvents(DWORD waitTimeoutMs, bool expectNeedInput) noexcept
+MfHardwareVideoEncoder::DrainMftEvents(DWORD waitTimeoutMs, bool expectNeedInput, bool waitForOutput) noexcept
 {
     if (!m_isAsyncMft || m_eventGen == nullptr)
     {
         return S_OK;
     }
 
+    if (m_asyncCallback == nullptr)
+    {
+        m_asyncCallback.Attach(new (std::nothrow) MfAsyncEventCallback(this));
+        if (m_asyncCallback != nullptr)
+        {
+            std::lock_guard<std::mutex> evLock(m_asyncEventMutex);
+            if (!m_asyncGetEventPending && SUCCEEDED(m_eventGen->BeginGetEvent(m_asyncCallback.Get(), nullptr)))
+            {
+                m_asyncGetEventPending = true;
+            }
+        }
+    }
+
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitTimeoutMs);
+    bool pulledOutput = false;
     while (true)
     {
-        if (expectNeedInput && m_asyncNeedInputTokens > 0U)
+        Microsoft::WRL::ComPtr<IMFMediaEvent> evt;
         {
-            // Non-blocking drain of any ready output before returning to submit input.
-            Microsoft::WRL::ComPtr<IMFMediaEvent> nonBlockingEvt;
-            const HRESULT nbHr = m_eventGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &nonBlockingEvt);
-            if (nbHr == MF_E_NO_EVENTS_AVAILABLE)
+            std::lock_guard<std::mutex> evLock(m_asyncEventMutex);
+            if (!m_asyncEventQueue.empty())
             {
-                return S_OK;
+                evt = m_asyncEventQueue.front();
+                m_asyncEventQueue.pop_front();
             }
-            if (FAILED(nbHr) || nonBlockingEvt == nullptr)
-            {
-                return FAILED(nbHr) ? nbHr : E_FAIL;
-            }
-            MediaEventType evType = MEUnknown;
-            (void)nonBlockingEvt->GetType(&evType);
-            HRESULT evStatus = S_OK;
-            (void)nonBlockingEvt->GetStatus(&evStatus);
-            if (FAILED(evStatus))
-            {
-                return evStatus;
-            }
-            if (evType == METransformNeedInput)
-            {
-                ++m_asyncNeedInputTokens;
-            }
-            else if (evType == METransformHaveOutput)
-            {
-                PendingInputMetadata meta{};
-                if (!m_pendingInputs.empty())
-                {
-                    meta = m_pendingInputs.front();
-                }
-                const HRESULT pullHr = PullOutputSampleAndEnqueue(meta);
-                if (pullHr == S_OK && !m_pendingInputs.empty())
-                {
-                    m_pendingInputs.pop_front();
-                }
-                if (FAILED(pullHr) && pullHr != MF_E_TRANSFORM_NEED_MORE_INPUT)
-                {
-                    return pullHr;
-                }
-            }
-            else if (evType == MEError)
-            {
-                return FAILED(evStatus) ? evStatus : E_FAIL;
-            }
-            continue;
         }
 
-        Microsoft::WRL::ComPtr<IMFMediaEvent> evt;
-        const HRESULT hr = m_eventGen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt);
-        if (hr == MF_E_NO_EVENTS_AVAILABLE)
+        if (evt == nullptr)
         {
-            if (!expectNeedInput || m_asyncNeedInputTokens > 0U)
+            const bool needInputSatisfied = !expectNeedInput || (m_asyncNeedInputTokens > 0U);
+            const bool outputSatisfied = !waitForOutput || pulledOutput || m_pendingInputs.empty();
+            if (needInputSatisfied && outputSatisfied)
             {
                 return S_OK;
             }
-            if (std::chrono::steady_clock::now() >= deadline)
+            if (waitTimeoutMs == 0U || std::chrono::steady_clock::now() >= deadline)
             {
-                return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                if (expectNeedInput && m_asyncNeedInputTokens == 0U)
+                {
+                    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                }
+                return S_OK;
             }
-            std::this_thread::sleep_for(std::chrono::microseconds(250));
+            std::unique_lock<std::mutex> evLock(m_asyncEventMutex);
+            m_asyncEventCv.wait_until(evLock, deadline, [this]() {
+                return !m_asyncEventQueue.empty() || m_shuttingDown.load(std::memory_order_acquire);
+            });
             continue;
-        }
-        if (FAILED(hr) || evt == nullptr)
-        {
-            return FAILED(hr) ? hr : E_FAIL;
         }
 
         MediaEventType evType = MEUnknown;
@@ -1352,11 +1512,6 @@ MfHardwareVideoEncoder::DrainMftEvents(DWORD waitTimeoutMs, bool expectNeedInput
         if (evType == METransformNeedInput)
         {
             ++m_asyncNeedInputTokens;
-            if (expectNeedInput)
-            {
-                // Continue non-blocking loop to pick up any immediately queued outputs.
-                continue;
-            }
         }
         else if (evType == METransformHaveOutput)
         {
@@ -1366,23 +1521,26 @@ MfHardwareVideoEncoder::DrainMftEvents(DWORD waitTimeoutMs, bool expectNeedInput
                 meta = m_pendingInputs.front();
             }
             const HRESULT pullHr = PullOutputSampleAndEnqueue(meta);
-            if (pullHr == S_OK && !m_pendingInputs.empty())
+            if (pullHr == S_OK)
             {
-                m_pendingInputs.pop_front();
+                pulledOutput = true;
+                if (!m_pendingInputs.empty())
+                {
+                    m_pendingInputs.pop_front();
+                }
             }
             if (FAILED(pullHr) && pullHr != MF_E_TRANSFORM_NEED_MORE_INPUT)
             {
                 return pullHr;
             }
         }
+        else if (evType == METransformDrainComplete)
+        {
+            return S_OK;
+        }
         else if (evType == MEError)
         {
             return FAILED(evStatus) ? evStatus : E_FAIL;
-        }
-
-        if (expectNeedInput && std::chrono::steady_clock::now() >= deadline)
-        {
-            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         }
     }
 }
@@ -1538,7 +1696,8 @@ MfHardwareVideoEncoder::EncodeGpuTexture(
         {
             --m_asyncNeedInputTokens;
         }
-        hr = DrainMftEvents(5U, false);
+        const DWORD outputWaitMs = m_config.LowLatencyTuning ? 12U : 0U;
+        hr = DrainMftEvents(outputWaitMs, false, m_config.LowLatencyTuning);
         if (FAILED(hr))
         {
             m_metrics.LastHResult = hr;
@@ -1594,6 +1753,34 @@ MfHardwareVideoEncoder::TryPopEncodedFrame(EncodedFramePacket& outPacket) noexce
     std::lock_guard<std::mutex> lock(m_mutex);
     m_metrics.EncodedQueueDepth = m_encodedQueue.Size();
     return true;
+}
+
+HRESULT
+MfHardwareVideoEncoder::FlushAndDrain(uint32_t timeoutMs) noexcept
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_initialized || m_mft == nullptr)
+    {
+        return E_NOT_VALID_STATE;
+    }
+    (void)m_mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+    if (m_isAsyncMft)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (!m_pendingInputs.empty() && std::chrono::steady_clock::now() < deadline)
+        {
+            const HRESULT hr = DrainMftEvents(25U, false, true);
+            if (FAILED(hr))
+            {
+                return hr;
+            }
+            if (m_asyncEventQueue.empty() && m_pendingInputs.empty())
+            {
+                break;
+            }
+        }
+    }
+    return S_OK;
 }
 
 void
@@ -1692,6 +1879,12 @@ MfHardwareVideoEncoder::Shutdown() noexcept
 void
 MfHardwareVideoEncoder::ReleaseResourcesLocked() noexcept
 {
+    m_shuttingDown.store(true, std::memory_order_release);
+    m_asyncEventCv.notify_all();
+    if (m_asyncCallback != nullptr)
+    {
+        static_cast<MfAsyncEventCallback*>(m_asyncCallback.Get())->DetachOwner();
+    }
     m_initialized = false;
     m_metrics.Initialized = false;
 
@@ -1706,6 +1899,14 @@ MfHardwareVideoEncoder::ReleaseResourcesLocked() noexcept
             (void)mfShutdown->Shutdown();
         }
     }
+
+    {
+        std::lock_guard<std::mutex> evLock(m_asyncEventMutex);
+        m_asyncEventQueue.clear();
+        m_asyncGetEventPending = false;
+    }
+    m_asyncCallback.Reset();
+    m_shuttingDown.store(false, std::memory_order_release);
 
     m_codecApi.Reset();
     m_eventGen.Reset();
