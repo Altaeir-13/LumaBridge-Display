@@ -315,6 +315,7 @@ wmain(int argc, wchar_t* argv[])
     const auto startTime = std::chrono::steady_clock::now();
     std::string lastCoreTelemetryJson;
     bool fatalError = false;
+    bool durationExpired = false;
 
     do
     {
@@ -387,6 +388,7 @@ wmain(int argc, wchar_t* argv[])
                     std::chrono::steady_clock::now() - startTime).count();
                 if (elapsedMs >= static_cast<long long>(cfg.DurationMs))
                 {
+                    durationExpired = true;
                     break;
                 }
             }
@@ -498,17 +500,22 @@ wmain(int argc, wchar_t* argv[])
             jsonLen > 0U && jsonLen < sizeof(jsonBuf))
         {
             jsonBuf[jsonLen] = '\0';
-            lastCoreTelemetryJson.assign(jsonBuf, jsonLen);
+            std::string candidateJson(jsonBuf, jsonLen);
+            if (lastCoreTelemetryJson.empty() ||
+                candidateJson.find("\"frames_delivered\": 0") == std::string::npos)
+            {
+                lastCoreTelemetryJson = std::move(candidateJson);
+            }
         }
 
         (void)lb_node_receiver_stop(rxSess);
-        if (cfg.Reconnect && !g_StopRequested.load(std::memory_order_acquire))
+        if (cfg.Reconnect && !durationExpired && !g_StopRequested.load(std::memory_order_acquire))
         {
             (void)decoder.Flush();
             (void)presenter.RenderProtectedBlank();
             Sleep(cfg.ReconnectDelayMs);
         }
-    } while (cfg.Reconnect && !g_StopRequested.load(std::memory_order_acquire) &&
+    } while (cfg.Reconnect && !durationExpired && !g_StopRequested.load(std::memory_order_acquire) &&
              (cfg.MaxFrames == 0ULL || decoder.GetMetricsSnapshot().FramesDecoded < cfg.MaxFrames));
 
     (void)lb_node_destroy(rxNode);
