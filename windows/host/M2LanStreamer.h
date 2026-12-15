@@ -59,6 +59,9 @@ int RunM2NvencLoopbackSelfTest() noexcept;
 /// Real GPU D3D11 + MF Hardware MFT -> QUIC/TLS 1.3 -> MF MFT Decode + Bitrate Reconf + ProtectedBlank loopback test.
 int RunM3MfHardwareLoopbackSelfTest() noexcept;
 
+/// Real desktop MIRROR (WindowsMirrorSource + MF HW MFT -> QUIC/TLS 1.3) ProtectedBlank + stale-drop + IDR recovery loopback test.
+int RunM3MirrorProtectedBlankSelfTest() noexcept;
+
 #else
 
 class M2LanStreamer final {

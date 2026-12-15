@@ -6,6 +6,7 @@
 #include "FrameConsumer.h"
 #include "H264BitstreamValidator.h"
 #include "NvencH264Encoder.h"
+#include "VideoEncoderTypes.h"
 #include "VirtualDisplayStimulus.h"
 
 #include <algorithm>
@@ -30,6 +31,12 @@ struct HostGateConfig
     double MinNvencEncodeRatio{0.0};
     double MaxNvencDropRatio{1.0};
     uint64_t MinNvencEncodedFrames{0ULL};
+    bool EnableHardwareEncoder{false};
+    bool RequireHardwareEncoder{false};
+    uint64_t MinHardwareEncodedFrames{0ULL};
+    double MinHardwareEncodeRatio{0.0};
+    double MaxHardwareDropRatio{1.0};
+    EncoderBackendKind RequestedEncoderBackend{EncoderBackendKind::Nvenc};
 };
 
 struct HostGateEvaluation
@@ -42,6 +49,7 @@ struct HostGateEvaluation
     bool TransportContractOk{false};
     bool GpuTransportOk{false};
     bool NvencOk{false};
+    bool HardwareEncoderOk{false};
     bool H264DecodeOk{false};
     bool H264PsnrOk{false};
     bool TimestampsOk{false};
@@ -60,7 +68,8 @@ EvaluateHostGates(
     const HostGateConfig& gateCfg,
     bool nvencInitFatal,
     HRESULT nvencLastHr,
-    HRESULT runHr
+    HRESULT runHr,
+    const VideoEncoderMetricsSnapshot* videoEncoderSnap = nullptr
     ) noexcept
 {
     HostGateEvaluation eval{};
@@ -134,8 +143,14 @@ EvaluateHostGates(
          metrics.AdapterMismatchErrors == 0ULL &&
          (config.VerifySyntheticPattern || metrics.CpuStagingReadsPerformed == 0ULL));
 
+    const bool incompatibleNvencSelection =
+        gateCfg.RequireNvenc &&
+        ((gateCfg.RequestedEncoderBackend == EncoderBackendKind::MediaFoundationHardware) ||
+         (videoEncoderSnap != nullptr &&
+          videoEncoderSnap->ActiveBackend == EncoderBackendKind::MediaFoundationHardware));
+
     bool nvencOk = !gateCfg.RequireNvenc;
-    if (gateCfg.RequireNvenc)
+    if (gateCfg.RequireNvenc && !incompatibleNvencSelection)
     {
         const uint64_t minEncoded = (std::max)(1ULL, gateCfg.MinNvencEncodedFrames);
         const bool baseNvencOk =
@@ -156,7 +171,75 @@ EvaluateHostGates(
                  gateCfg.MaxNvencDropRatio);
         nvencOk = baseNvencOk && ratioOk && dropsOk;
     }
+    else if (incompatibleNvencSelection)
+    {
+        nvencOk = false;
+    }
     eval.NvencOk = nvencOk;
+
+    bool hwOk = !gateCfg.RequireHardwareEncoder;
+    if (gateCfg.RequireHardwareEncoder)
+    {
+        const uint64_t minHwEncoded = (std::max)(1ULL, gateCfg.MinHardwareEncodedFrames);
+        if (videoEncoderSnap != nullptr)
+        {
+            const bool mfHwVerified =
+                (videoEncoderSnap->ActiveBackend != EncoderBackendKind::MediaFoundationHardware) ||
+                (videoEncoderSnap->HardwareUrlPresent && videoEncoderSnap->D3d11AwareVerified);
+            const bool backendMatches =
+                (gateCfg.RequestedEncoderBackend == EncoderBackendKind::Auto) ||
+                (videoEncoderSnap->ActiveBackend == gateCfg.RequestedEncoderBackend);
+            const bool baseHwOk =
+                !nvencInitFatal &&
+                SUCCEEDED(nvencLastHr) &&
+                SUCCEEDED(videoEncoderSnap->LastHResult) &&
+                videoEncoderSnap->Initialized &&
+                videoEncoderSnap->HardwareEncoded &&
+                !videoEncoderSnap->SoftwareFallbackUsed &&
+                !videoEncoderSnap->Adapter.IsSoftware &&
+                mfHwVerified &&
+                backendMatches &&
+                videoEncoderSnap->FramesEncoded >= minHwEncoded &&
+                videoEncoderSnap->TotalBitstreamBytes > 0ULL;
+            const bool hwRatioOk =
+                (gateCfg.MinHardwareEncodeRatio <= 0.0) ||
+                (metrics.FramesValid > 0ULL &&
+                 (static_cast<double>(videoEncoderSnap->FramesEncoded) / static_cast<double>(metrics.FramesValid)) >=
+                     gateCfg.MinHardwareEncodeRatio);
+            const uint64_t totalHwDrops = videoEncoderSnap->DroppedFrames + videoEncoderSnap->EncodedQueueDrops;
+            const bool hwDropsOk =
+                (gateCfg.MaxHardwareDropRatio >= 1.0) ||
+                (videoEncoderSnap->FramesSubmitted > 0ULL &&
+                 (static_cast<double>(totalHwDrops) / static_cast<double>(videoEncoderSnap->FramesSubmitted)) <=
+                     gateCfg.MaxHardwareDropRatio);
+            hwOk = baseHwOk && hwRatioOk && hwDropsOk;
+        }
+        else if (gateCfg.RequestedEncoderBackend == EncoderBackendKind::MediaFoundationHardware)
+        {
+            hwOk = false;
+        }
+        else
+        {
+            const bool baseHwNvencOk =
+                !nvencInitFatal &&
+                SUCCEEDED(nvencLastHr) &&
+                nvencSnap.NvencFramesEncoded >= minHwEncoded &&
+                nvencSnap.TotalBitstreamBytes > 0ULL;
+            const bool hwRatioOk =
+                (gateCfg.MinHardwareEncodeRatio <= 0.0) ||
+                (metrics.FramesValid > 0ULL &&
+                 (static_cast<double>(nvencSnap.NvencFramesEncoded) / static_cast<double>(metrics.FramesValid)) >=
+                     gateCfg.MinHardwareEncodeRatio);
+            const uint64_t totalHwDrops = nvencSnap.NvencDroppedFrames + nvencSnap.EncodedQueueDrops;
+            const bool hwDropsOk =
+                (gateCfg.MaxHardwareDropRatio >= 1.0) ||
+                (nvencSnap.NvencFramesSubmitted > 0ULL &&
+                 (static_cast<double>(totalHwDrops) / static_cast<double>(nvencSnap.NvencFramesSubmitted)) <=
+                     gateCfg.MaxHardwareDropRatio);
+            hwOk = baseHwNvencOk && hwRatioOk && hwDropsOk;
+        }
+    }
+    eval.HardwareEncoderOk = hwOk;
 
     const bool workerHealthyForDecode =
         (!h264WorkerSnap.Enabled) ||
@@ -209,7 +292,12 @@ EvaluateHostGates(
             (!gateCfg.EnableNvenc || !nvencSnap.Initialized) ||
             ((gateCfg.RequireWidth == 0U || nvencSnap.Width == gateCfg.RequireWidth) &&
              (gateCfg.RequireHeight == 0U || nvencSnap.Height == gateCfg.RequireHeight));
-        resolutionOk = frameDimOk && nvencDimOk;
+        const bool hwEncoderDimOk =
+            (!gateCfg.EnableHardwareEncoder || videoEncoderSnap == nullptr || !videoEncoderSnap->Initialized ||
+             videoEncoderSnap->Width == 0U || videoEncoderSnap->Height == 0U) ||
+            ((gateCfg.RequireWidth == 0U || videoEncoderSnap->Width == gateCfg.RequireWidth) &&
+             (gateCfg.RequireHeight == 0U || videoEncoderSnap->Height == gateCfg.RequireHeight));
+        resolutionOk = frameDimOk && nvencDimOk && hwEncoderDimOk;
     }
     eval.ResolutionOk = resolutionOk;
 
@@ -238,6 +326,7 @@ EvaluateHostGates(
         eval.TransportContractOk &&
         eval.GpuTransportOk &&
         eval.NvencOk &&
+        eval.HardwareEncoderOk &&
         eval.H264DecodeOk &&
         eval.H264PsnrOk &&
         eval.TimestampsOk &&

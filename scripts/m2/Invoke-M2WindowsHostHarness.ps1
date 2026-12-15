@@ -137,6 +137,11 @@ param(
 
     [Parameter(ParameterSetName = 'Run')]
     [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateRange(0, 1000000)]
+    [int]$MinHardwareEncodedFrames = 0,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
     [ValidateSet('h264', 'hevc')]
     [string]$Codec = 'h264',
 
@@ -444,8 +449,12 @@ function Build-M2HostArguments {
         [int]$MirrorMonitor = 0,
         [string]$MirrorWindowHwnd = '',
         [ValidateSet('nvenc', 'mf-hw', 'auto')][string]$EncoderBackend = 'nvenc',
+        [int]$MinHardwareEncodedFrames = 0,
         [ValidateSet('h264', 'hevc')][string]$Codec = 'h264'
     )
+    if ($EncoderBackend -eq 'mf-hw' -and $MinNvencEncodedFrames -gt 0) {
+        throw 'MinNvencEncodedFrames cannot be used with -EncoderBackend mf-hw; use -MinHardwareEncodedFrames instead.'
+    }
     $trimmedHwnd = if ($null -eq $MirrorWindowHwnd) { '' } else { $MirrorWindowHwnd.Trim() }
     if (-not [string]::IsNullOrWhiteSpace($trimmedHwnd)) {
         if ($SourceMode -ne 'mirror') {
@@ -496,35 +505,29 @@ function Build-M2HostArguments {
             $argsOut.Add('--mirror-monitor')
             $argsOut.Add([string]$MirrorMonitor)
         }
-        foreach ($tok in @(
-            '--nvenc',
-            '--require-nvenc',
-            '--nvenc-bitrate-bps', [string]$NvencBitrateBps,
-            '--duration-ms', [string]$profile.DurationMs,
-            '--duration-counts-connected'
-        )) {
-            $argsOut.Add($tok)
-        }
     }
     else {
-        foreach ($tok in @(
-            '--pipe', $PipePath,
-            '--transport', 'gpu',
-            '--require-gpu-shared',
-            '--nvenc',
-            '--require-nvenc',
-            '--nvenc-bitrate-bps', [string]$NvencBitrateBps,
-            '--duration-ms', [string]$profile.DurationMs,
-            '--duration-counts-connected'
-        )) {
-            $argsOut.Add($tok)
-        }
+        $argsOut.Add('--pipe')
+        $argsOut.Add($PipePath)
+        $argsOut.Add('--transport')
+        $argsOut.Add('gpu')
+        $argsOut.Add('--require-gpu-shared')
     }
 
-    if ($EncoderBackend -ne 'nvenc') {
+    if ($EncoderBackend -eq 'nvenc') {
+        $argsOut.Add('--nvenc')
+        $argsOut.Add('--require-nvenc')
+    }
+    else {
         $argsOut.Add('--encoder-backend')
         $argsOut.Add($EncoderBackend)
+        $argsOut.Add('--require-hardware-encoder')
     }
+    $argsOut.Add('--nvenc-bitrate-bps')
+    $argsOut.Add([string]$NvencBitrateBps)
+    $argsOut.Add('--duration-ms')
+    $argsOut.Add([string]$profile.DurationMs)
+    $argsOut.Add('--duration-counts-connected')
     if ($Codec -ne 'h264') {
         $argsOut.Add('--codec')
         $argsOut.Add($Codec)
@@ -557,9 +560,23 @@ function Build-M2HostArguments {
         $argsOut.Add('--min-frames')
         $argsOut.Add([string]$profile.MinFrames)
     }
-    if ($profile.MinNvencEncodedFrames -gt 0) {
-        $argsOut.Add('--min-nvenc-encoded-frames')
-        $argsOut.Add([string]$profile.MinNvencEncodedFrames)
+    if ($EncoderBackend -eq 'nvenc') {
+        if ($profile.MinNvencEncodedFrames -gt 0) {
+            $argsOut.Add('--min-nvenc-encoded-frames')
+            $argsOut.Add([string]$profile.MinNvencEncodedFrames)
+        }
+        if ($MinHardwareEncodedFrames -gt 0) {
+            $argsOut.Add('--require-hardware-encoder')
+            $argsOut.Add('--min-hardware-encoded-frames')
+            $argsOut.Add([string]$MinHardwareEncodedFrames)
+        }
+    }
+    else {
+        $resolvedMinHw = if ($MinHardwareEncodedFrames -gt 0) { $MinHardwareEncodedFrames } else { $profile.MinNvencEncodedFrames }
+        if ($resolvedMinHw -gt 0) {
+            $argsOut.Add('--min-hardware-encoded-frames')
+            $argsOut.Add([string]$resolvedMinHw)
+        }
     }
     if ($profile.RequireValidTimestamps) {
         $argsOut.Add('--require-valid-timestamps')
@@ -670,9 +687,13 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     New-Item -Path $ReportDir -ItemType Directory -Force | Out-Null
 
-    $pnp = Get-PnpDevice -InstanceId 'ROOT\DISPLAY\0000' -ErrorAction SilentlyContinue |
-        Select-Object -First 1 Status, Problem, FriendlyName
-    $pipeReady = Test-Path $PipePath
+    $pnp = $null
+    $pipeReady = $false
+    if ($SourceMode -eq 'extend') {
+        $pnp = Get-PnpDevice -InstanceId 'ROOT\DISPLAY\0000' -ErrorAction SilentlyContinue |
+            Select-Object -First 1 Status, Problem, FriendlyName
+        $pipeReady = Test-Path $PipePath
+    }
     $route = Find-NetRoute -RemoteIPAddress $validatedRemoteIp -ErrorAction SilentlyContinue |
         Select-Object -First 1 InterfaceAlias, IPAddress, NextHop
     $neigh = Get-NetNeighbor -IPAddress $validatedRemoteIp -ErrorAction SilentlyContinue |
@@ -716,7 +737,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         op_port                  = $resolvedPorts.OpPort
         transport                = $Transport
         peer_device_id           = $pinnedDeviceId
-        pipe_path                = $PipePath
+        pipe_path                = if ($SourceMode -eq 'mirror') { 'NotApplicable(MirrorMode)' } else { $PipePath }
         mode                     = $execProfile.Mode
         qualification_profile    = $execProfile.QualificationProfile
         duration_ms              = $execProfile.DurationMs
@@ -725,12 +746,14 @@ if ($MyInvocation.InvocationName -ne '.') {
         require_width            = $execProfile.RequireWidth
         require_height           = $execProfile.RequireHeight
         min_frames               = $execProfile.MinFrames
-        min_nvenc_encoded_frames = $execProfile.MinNvencEncodedFrames
+        min_nvenc_encoded_frames = if ($EncoderBackend -eq 'nvenc') { $execProfile.MinNvencEncodedFrames } else { 0 }
+        min_hardware_encoded_frames = if ($MinHardwareEncodedFrames -gt 0) { $MinHardwareEncodedFrames } elseif ($EncoderBackend -ne 'nvenc') { $execProfile.MinNvencEncodedFrames } else { 0 }
         nvenc_bitrate_bps        = $NvencBitrateBps
         json_summary_path        = $jsonSummaryPath
-        driver_status            = if ($SourceMode -eq 'mirror') { 'Skipped(MirrorMode)' } elseif ($pnp) { [string]$pnp.Status } else { 'Missing' }
-        driver_problem           = if ($SourceMode -eq 'mirror') { 'Skipped(MirrorMode)' } elseif ($pnp) { [string]$pnp.Problem } else { 'Missing' }
-        ipc_pipe_ready           = if ($SourceMode -eq 'mirror') { $true } else { [bool]$pipeReady }
+        driver_status            = if ($SourceMode -eq 'mirror') { 'NotApplicable(MirrorMode)' } elseif ($pnp) { [string]$pnp.Status } else { 'Missing' }
+        driver_problem           = if ($SourceMode -eq 'mirror') { 'NotApplicable(MirrorMode)' } elseif ($pnp) { [string]$pnp.Problem } else { 'Missing' }
+        ipc_pipe_status          = if ($SourceMode -eq 'mirror') { 'NotApplicable(MirrorMode)' } elseif ($pipeReady) { 'Ready' } else { 'Unavailable' }
+        ipc_pipe_ready           = if ($SourceMode -eq 'mirror') { $null } else { [bool]$pipeReady }
         source_mode              = $SourceMode
         encoder_backend          = $EncoderBackend
         codec                    = $Codec
@@ -754,7 +777,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     Write-Host ("[M2-HOST-HARNESS] UTC={0} Unix={1} LocalIP={2} -> Remote={3} Pair={4} Op={5} Transport={6}" -f `
         $preflight.utc_iso, $preflight.utc_unix, $preflight.local_ip, $validatedRemoteIp, $resolvedPorts.PairPort, $resolvedPorts.OpPort, $Transport)
     Write-Host ("[M2-HOST-HARNESS] Driver={0}/{1} Pipe={2} ARP={3} w32time={4} ArtifactVerified={5}" -f `
-        $preflight.driver_status, $preflight.driver_problem, $preflight.ipc_pipe_ready, $preflight.arp_state, $preflight.w32time_status, $preflight.artifact_hashes_verified)
+        $preflight.driver_status, $preflight.driver_problem, $preflight.ipc_pipe_status, $preflight.arp_state, $preflight.w32time_status, $preflight.artifact_hashes_verified)
     Write-Host ("[M2-HOST-HARNESS] ReportDir={0}" -f $ReportDir)
 
     if ($SourceMode -eq 'extend' -and ($preflight.driver_status -ne 'OK' -or -not $preflight.ipc_pipe_ready)) {
@@ -796,6 +819,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         -MirrorMonitor $MirrorMonitor `
         -MirrorWindowHwnd $MirrorWindowHwnd `
         -EncoderBackend $EncoderBackend `
+        -MinHardwareEncodedFrames $MinHardwareEncodedFrames `
         -Codec $Codec `
         -CorrelationId $resolvedCorrId
 

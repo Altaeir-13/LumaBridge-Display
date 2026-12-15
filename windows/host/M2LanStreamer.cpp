@@ -19,9 +19,11 @@
 #include "H264BitstreamValidator.h"
 #include "HostVideoPipeline.h"
 #include "VideoEncoderFactory.h"
+#include "WindowsMirrorSource.h"
 #include "lumabridge_ffi.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -661,6 +663,377 @@ int RunM2NvencLoopbackSelfTest() noexcept {
 
 int RunM3MfHardwareLoopbackSelfTest() noexcept {
     return RunEncoderLoopbackSelfTest(EncoderBackendKind::MediaFoundationHardware, "M3-MFHW-SELFTEST");
+}
+
+int RunM3MirrorProtectedBlankSelfTest() noexcept {
+    const char* tag = "M3-MIRROR-BLANK-SELFTEST";
+    LbGlobalResourceCounters before{};
+    before.abi = MakeAbiHeader<LbGlobalResourceCounters>();
+    (void)lb_core_get_global_resource_counters(&before);
+
+    // 1. Create a small visible, moving-color stimulus window on the interactive desktop.
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hbrBackground = CreateSolidBrush(RGB(16, 80, 192));
+    wc.lpszClassName = L"LumaBridgeMirrorBlankSelftestWnd";
+    (void)RegisterClassW(&wc);
+    HWND testWnd = CreateWindowExW(
+        WS_EX_TOPMOST,
+        wc.lpszClassName,
+        L"LumaBridge Mirror Blank Selftest",
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        40,
+        40,
+        400,
+        240,
+        nullptr,
+        nullptr,
+        wc.hInstance,
+        nullptr);
+    if (testWnd == nullptr) {
+        if (wc.hbrBackground != nullptr) {
+            DeleteObject(wc.hbrBackground);
+        }
+        (void)UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        std::fprintf(stderr, "[%s] Failed creating stimulus window.\n", tag);
+        return EXIT_FAILURE;
+    }
+    ShowWindow(testWnd, SW_SHOW);
+    UpdateWindow(testWnd);
+
+    auto pumpAndPaint = [&](uint32_t step) {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (HDC hdc = GetDC(testWnd)) {
+            RECT rc{};
+            GetClientRect(testWnd, &rc);
+            HBRUSH br = CreateSolidBrush(RGB(
+                static_cast<BYTE>((step * 23U) & 0xFFU),
+                static_cast<BYTE>((step * 41U) & 0xFFU),
+                static_cast<BYTE>((step * 67U) & 0xFFU)));
+            FillRect(hdc, &rc, br);
+            DeleteObject(br);
+            ReleaseDC(testWnd, hdc);
+        }
+    };
+
+    auto destroyTestWindow = [&]() {
+        if (testWnd != nullptr) {
+            DestroyWindow(testWnd);
+            testWnd = nullptr;
+        }
+        if (wc.hbrBackground != nullptr) {
+            DeleteObject(wc.hbrBackground);
+            wc.hbrBackground = nullptr;
+        }
+        (void)UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    };
+
+    // 2. Initialize real WindowsMirrorSource (monitor 0, NOT real desktop extension).
+    WindowsMirrorSource mirrorSource;
+    MirrorSourceConfig mirrorCfg{};
+    mirrorCfg.TargetKind = MirrorTargetKind::Monitor;
+    mirrorCfg.MonitorIndex = 0U;
+    mirrorCfg.AcquireTimeoutMs = 16U;
+    const HRESULT mirHr = mirrorSource.Initialize(mirrorCfg);
+    if (FAILED(mirHr)) {
+        destroyTestWindow();
+        std::fprintf(stderr, "[%s] WindowsMirrorSource::Initialize failed (hr=0x%08lX).\n",
+                     tag, static_cast<unsigned long>(mirHr));
+        return EXIT_FAILURE;
+    }
+
+    const MirrorSourceMetricsSnapshot initMirSnap = mirrorSource.GetMirrorMetricsSnapshot();
+    const uint32_t kWidth = (initMirSnap.Width > 0U) ? initMirSnap.Width : 1920U;
+    const uint32_t kHeight = (initMirSnap.Height > 0U) ? initMirSnap.Height : 1080U;
+    const uint32_t kFps = 60U;
+
+    VideoEncoderConfig encCfg{};
+    encCfg.Width = kWidth;
+    encCfg.Height = kHeight;
+    encCfg.TargetFps = kFps;
+    encCfg.BitrateBps = 12000000U;
+    encCfg.MaxBitrateBps = 16000000U;
+    encCfg.GopLength = 60U;
+    encCfg.Codec = VideoCodec::H264;
+    encCfg.RequestedBackend = EncoderBackendKind::MediaFoundationHardware;
+    encCfg.FallbackPolicy = EncoderFallbackPolicy::StrictHardwareSameAdapter;
+    encCfg.LowLatencyTuning = true;
+    encCfg.RepeatSpsPpsEveryIdr = true;
+
+    EncoderSelectionResult sel{};
+    HRESULT encInitHr = S_OK;
+    std::unique_ptr<IVideoEncoder> encoder = CreateAndInitializeVideoEncoder(
+        mirrorSource.GetD3d11Device(), mirrorSource.GetD3d11Context(), encCfg, &sel, &encInitHr);
+    if (encoder == nullptr) {
+        mirrorSource.Shutdown();
+        destroyTestWindow();
+        std::fprintf(stderr, "[%s] CreateAndInitializeVideoEncoder failed (hr=0x%08lX, reason=%s).\n",
+                     tag, static_cast<unsigned long>(encInitHr), sel.Reason.c_str());
+        return EXIT_FAILURE;
+    }
+
+    // 3. Start in-process pinned-peer loopback receiver + M2LanStreamer.
+    LbNodeConfig rxNodeCfg{};
+    rxNodeCfg.abi = MakeAbiHeader<LbNodeConfig>();
+    rxNodeCfg.role = static_cast<uint32_t>(LB_NODE_ROLE_CONTROLLER);
+    rxNodeCfg.transport_kind = static_cast<uint32_t>(LB_NODE_TRANSPORT_KIND_QUIC_DATAGRAM);
+    rxNodeCfg.max_virtual_displays = 1U;
+    rxNodeCfg.heartbeat_timeout_ms = 8000U;
+    const char* rxName = "M3MirrorBlankRx";
+    std::memcpy(rxNodeCfg.friendly_name, rxName, std::strlen(rxName));
+    rxNodeCfg.friendly_name_len = static_cast<uint32_t>(std::strlen(rxName));
+
+    LbNodeHandle* rxNode = nullptr;
+    if (lb_node_create(&rxNodeCfg, &rxNode) != LB_STATUS_OK || rxNode == nullptr) {
+        encoder->Shutdown();
+        mirrorSource.Shutdown();
+        destroyTestWindow();
+        return EXIT_FAILURE;
+    }
+
+    LbReceiverStartConfig rxStart{};
+    rxStart.abi = MakeAbiHeader<LbReceiverStartConfig>();
+    rxStart.transport_kind = rxNodeCfg.transport_kind;
+    const char* bindIp = "127.0.0.1:0";
+    std::memcpy(rxStart.bind_addr_utf8, bindIp, std::strlen(bindIp));
+    rxStart.bind_addr_len = static_cast<uint32_t>(std::strlen(bindIp));
+    rxStart.width = static_cast<uint16_t>(kWidth);
+    rxStart.height = static_cast<uint16_t>(kHeight);
+    rxStart.fps_num = static_cast<uint16_t>(kFps);
+    rxStart.fps_den = 1U;
+    rxStart.enable_mdns = 0U;
+    rxStart.approval_cb = &SelftestOnlyLoopbackApprovalCallback;
+    rxStart.approval_user_ctx = nullptr;
+
+    LbReceiverSessionHandle* rxSess = nullptr;
+    if (lb_node_receiver_start(rxNode, &rxStart, &rxSess) != LB_STATUS_OK || rxSess == nullptr) {
+        (void)lb_node_destroy(rxNode);
+        encoder->Shutdown();
+        mirrorSource.Shutdown();
+        destroyTestWindow();
+        return EXIT_FAILURE;
+    }
+
+    LbReceiverEndpoints ep{};
+    ep.abi = MakeAbiHeader<LbReceiverEndpoints>();
+    if (lb_node_receiver_get_endpoints(rxSess, &ep) != LB_STATUS_OK) {
+        (void)lb_node_receiver_stop(rxSess);
+        (void)lb_node_destroy(rxNode);
+        encoder->Shutdown();
+        mirrorSource.Shutdown();
+        destroyTestWindow();
+        return EXIT_FAILURE;
+    }
+
+    M2LanStreamConfig streamCfg{};
+    streamCfg.friendlyName = tag;
+    streamCfg.transport = "quic-datagram";
+    streamCfg.pairAddr = reinterpret_cast<const char*>(ep.pair_addr_utf8);
+    streamCfg.opAddr = reinterpret_cast<const char*>(ep.op_addr_utf8);
+    streamCfg.pin = reinterpret_cast<const char*>(ep.pin_ascii);
+    streamCfg.peerDeviceIdHex = reinterpret_cast<const char*>(ep.device_id_hex);
+    streamCfg.width = static_cast<uint16_t>(kWidth);
+    streamCfg.height = static_cast<uint16_t>(kHeight);
+    streamCfg.fps = static_cast<uint16_t>(kFps);
+    streamCfg.initialBitrateBps = encCfg.BitrateBps;
+    streamCfg.useSelftestLoopbackApproval = true;
+
+    M2LanStreamer streamer;
+    if (!streamer.Start(streamCfg)) {
+        (void)lb_node_receiver_stop(rxSess);
+        (void)lb_node_destroy(rxNode);
+        encoder->Shutdown();
+        mirrorSource.Shutdown();
+        destroyTestWindow();
+        return EXIT_FAILURE;
+    }
+
+    H264StreamValidationSession decoderValidator;
+    decoderValidator.Configure(true, kFps, false, 25.0);
+    (void)decoderValidator.PrewarmDecoder(kWidth, kHeight, kFps);
+
+    const uint64_t qpcFreq = QueryQpcFreqSafe();
+    const uint64_t startQpc = QueryQpcNow();
+
+    std::atomic<uint32_t> preBlankRx{0U};
+    std::atomic<uint32_t> midBlanksRx{0U};
+    std::atomic<uint32_t> staleNonIdrAfterBlank{0U};
+    std::atomic<uint32_t> postBlankIdrRecovered{0U};
+    std::atomic<uint32_t> postBlankRx{0U};
+    std::atomic<uint32_t> endBlanksRx{0U};
+    std::atomic<bool> stopRxThread{false};
+
+    std::thread rxThread([&]() {
+        bool awaitingPostBlankIdr = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (!stopRxThread.load() && std::chrono::steady_clock::now() < deadline) {
+            LbReceiverMediaEvent evt{};
+            evt.abi = MakeAbiHeader<LbReceiverMediaEvent>();
+            if (lb_node_receiver_poll_event(rxSess, 50U, &evt) != LB_STATUS_OK) {
+                break;
+            }
+            if (evt.kind == static_cast<uint32_t>(LB_RECEIVER_EVENT_KIND_VIDEO_FRAME)) {
+                const bool isIdr = (evt.video_flags & 0x01U) != 0U;
+                EncodedFramePacket decPkt{};
+                decPkt.FrameSequence = evt.frame_id;
+                decPkt.PresentationFrameNumber = evt.frame_id;
+                decPkt.Width = kWidth;
+                decPkt.Height = kHeight;
+                decPkt.IsKeyFrame = isIdr;
+                decPkt.Bitstream.assign(evt.payload.data, evt.payload.data + evt.payload.len);
+                (void)lb_core_release_buffer(&evt.payload);
+
+                if (awaitingPostBlankIdr) {
+                    if (isIdr) {
+                        awaitingPostBlankIdr = false;
+                        postBlankIdrRecovered.fetch_add(1U);
+                    } else {
+                        staleNonIdrAfterBlank.fetch_add(1U);
+                    }
+                }
+
+                decoderValidator.SubmitPacket(decPkt);
+                if (midBlanksRx.load() == 0U) {
+                    preBlankRx.fetch_add(1U);
+                } else if (!awaitingPostBlankIdr) {
+                    postBlankRx.fetch_add(1U);
+                }
+            } else if (evt.kind == static_cast<uint32_t>(LB_RECEIVER_EVENT_KIND_PROTECTED_BLANK)) {
+                if (endBlanksRx.load() == 0U && postBlankRx.load() >= 3U) {
+                    endBlanksRx.fetch_add(1U);
+                    break;
+                }
+                midBlanksRx.fetch_add(1U);
+                awaitingPostBlankIdr = true;
+            } else if (evt.kind == static_cast<uint32_t>(LB_RECEIVER_EVENT_KIND_SESSION_CLOSED)) {
+                break;
+            }
+        }
+    });
+
+    // Phase 1: pre-blank mirrored streaming (>=3 frames decoded on receiver).
+    uint32_t step = 0U;
+    const auto phase1Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (preBlankRx.load() < 4U && std::chrono::steady_clock::now() < phase1Deadline) {
+        pumpAndPaint(++step);
+        const MirrorFrameResult fr = mirrorSource.AcquireNextFrame();
+        if (fr.Status == MirrorFrameStatus::Acquired && fr.GpuTexture != nullptr) {
+            if (SUCCEEDED(encoder->EncodeGpuTexture(
+                    fr.GpuTexture.Get(), fr.FrameSequence, static_cast<uint32_t>(fr.FrameSequence),
+                    fr.CaptureQpcTime, fr.CaptureQpcTime, fr.QpcFrequency))) {
+                EncodedFramePacket pkt{};
+                while (encoder->TryPopEncodedFrame(pkt)) {
+                    (void)streamer.SubmitEncodedPacket(pkt, qpcFreq, startQpc, nullptr, nullptr, nullptr);
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+
+    // Phase 2: trigger mid-session ProtectedBlank, drain stale pre-blank packets, hold 600ms, force IDR.
+    const uint64_t midBlankUs = ((QueryQpcNow() - startQpc) * 1000000ULL) / qpcFreq;
+    const bool sentMidBlank = streamer.SendProtectedBlank(midBlankUs);
+    {
+        EncodedFramePacket discardPkt{};
+        while (encoder->TryPopEncodedFrame(discardPkt)) {}
+    }
+
+    const auto holdEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+    while (std::chrono::steady_clock::now() < holdEnd) {
+        pumpAndPaint(++step);
+        (void)mirrorSource.AcquireNextFrame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+
+    // Phase 3: force IDR, drop any stale non-IDR packets, resume until >=3 post-blank frames received.
+    encoder->RequestForceIdr();
+    bool waitingForIdr = true;
+    const auto phase3Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    while (postBlankRx.load() < 4U && std::chrono::steady_clock::now() < phase3Deadline) {
+        pumpAndPaint(++step);
+        const MirrorFrameResult fr = mirrorSource.AcquireNextFrame();
+        if (fr.Status == MirrorFrameStatus::Acquired && fr.GpuTexture != nullptr) {
+            if (SUCCEEDED(encoder->EncodeGpuTexture(
+                    fr.GpuTexture.Get(), fr.FrameSequence, static_cast<uint32_t>(fr.FrameSequence),
+                    fr.CaptureQpcTime, fr.CaptureQpcTime, fr.QpcFrequency))) {
+                EncodedFramePacket pkt{};
+                while (encoder->TryPopEncodedFrame(pkt)) {
+                    if (waitingForIdr) {
+                        if (!pkt.IsKeyFrame) {
+                            continue;
+                        }
+                        waitingForIdr = false;
+                    }
+                    (void)streamer.SubmitEncodedPacket(pkt, qpcFreq, startQpc, nullptr, nullptr, nullptr);
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+
+    const uint64_t endBlankUs = ((QueryQpcNow() - startQpc) * 1000000ULL) / qpcFreq;
+    const bool sentEndBlank = streamer.SendProtectedBlank(endBlankUs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    stopRxThread.store(true);
+    rxThread.join();
+
+    decoderValidator.Finish();
+    const H264ValidationSummary decSummary = decoderValidator.GetSummary();
+    const VideoEncoderMetricsSnapshot encSnap = encoder->GetMetricsSnapshot();
+    const MirrorSourceMetricsSnapshot endMirSnap = mirrorSource.GetMirrorMetricsSnapshot();
+
+    streamer.Stop();
+    (void)lb_node_receiver_stop(rxSess);
+    (void)lb_node_destroy(rxNode);
+    decoderValidator.Shutdown();
+    encoder->Shutdown();
+    mirrorSource.Shutdown();
+    destroyTestWindow();
+
+    LbGlobalResourceCounters after{};
+    after.abi = MakeAbiHeader<LbGlobalResourceCounters>();
+    (void)lb_core_get_global_resource_counters(&after);
+
+    const bool ok =
+        !endMirSnap.IsRealDesktopExtension &&
+        encSnap.HardwareEncoded &&
+        encSnap.HardwareUrlPresent &&
+        encSnap.D3d11AwareVerified &&
+        !encSnap.SoftwareFallbackUsed &&
+        sentMidBlank &&
+        sentEndBlank &&
+        (preBlankRx.load() >= 3U) &&
+        (midBlanksRx.load() >= 1U) &&
+        (staleNonIdrAfterBlank.load() == 0U) &&
+        (postBlankIdrRecovered.load() >= 1U) &&
+        (postBlankRx.load() >= 3U) &&
+        (endBlanksRx.load() >= 1U) &&
+        (decSummary.DecodeFailures == 0ULL) &&
+        (decSummary.NalParseFailures == 0ULL) &&
+        (after.active_instances == before.active_instances) &&
+        (after.in_flight_buffers == before.in_flight_buffers) &&
+        (after.rust_buffers_allocated == after.rust_buffers_released);
+
+    std::printf(
+        "[%s] %s isExtend=%u preBlankRx=%u midBlanks=%u staleNonIdr=%u idrRecovered=%u postBlankRx=%u endBlanks=%u decoded=%llu decErrors=%llu leaked_bufs=%lld\n",
+        tag,
+        ok ? "PASS" : "FAIL",
+        endMirSnap.IsRealDesktopExtension ? 1U : 0U,
+        preBlankRx.load(),
+        midBlanksRx.load(),
+        staleNonIdrAfterBlank.load(),
+        postBlankIdrRecovered.load(),
+        postBlankRx.load(),
+        endBlanksRx.load(),
+        static_cast<unsigned long long>(decSummary.FramesDecoded),
+        static_cast<unsigned long long>(decSummary.DecodeFailures),
+        static_cast<long long>(after.rust_buffers_allocated - after.rust_buffers_released));
+    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 } // namespace lumabridge::host

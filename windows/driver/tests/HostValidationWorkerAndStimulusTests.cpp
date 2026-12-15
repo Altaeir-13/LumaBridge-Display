@@ -1405,6 +1405,159 @@ RunP0DExplicitSynchronousFallbackLifecycleBalanced()
     EXPECT_TRUE(threadChecksOk);
 }
 
+void
+RunM3HardwareEncoderAndNvencGateContracts()
+{
+    HostConsumerConfig cCfg{};
+    cCfg.MinFrames = 10ULL;
+
+    HostConsumerMetricsSnapshot cSnap{};
+    cSnap.HostProcessExitedNormally = true;
+    cSnap.TransportHealthy = true;
+    cSnap.QpcClockValid = true;
+    cSnap.QpcFrequency = 10000000ULL;
+    cSnap.FramesValid = 60ULL;
+    cSnap.LastFrameWidth = 1920U;
+    cSnap.LastFrameHeight = 1080U;
+
+    StimulusMetricsSnapshot stimSnap{};
+    H264ValidationSummary h264Snap{};
+    H264WorkerMetricsSnapshot h264WorkerSnap{};
+
+    NvencMetricsSnapshot nvSnap{};
+    nvSnap.Initialized = true;
+    nvSnap.Width = 1920U;
+    nvSnap.Height = 1080U;
+    nvSnap.NvencFramesSubmitted = 60ULL;
+    nvSnap.NvencFramesEncoded = 60ULL;
+    nvSnap.TotalBitstreamBytes = 600000ULL;
+
+    VideoEncoderMetricsSnapshot nvencVeSnap{};
+    nvencVeSnap.ActiveBackend = EncoderBackendKind::Nvenc;
+    nvencVeSnap.Codec = VideoCodec::H264;
+    nvencVeSnap.Adapter.VendorId = 0x10DEU;
+    nvencVeSnap.Adapter.IsSoftware = false;
+    nvencVeSnap.HardwareEncoded = true;
+    nvencVeSnap.GpuOnlyTransfer = true;
+    nvencVeSnap.SoftwareFallbackUsed = false;
+    nvencVeSnap.Initialized = true;
+    nvencVeSnap.Width = 1920U;
+    nvencVeSnap.Height = 1080U;
+    nvencVeSnap.FramesSubmitted = 60ULL;
+    nvencVeSnap.FramesEncoded = 60ULL;
+    nvencVeSnap.TotalBitstreamBytes = 600000ULL;
+
+    // 1. NVENC satisfies both NVENC gate and generic hardware encoder gate.
+    HostGateConfig bothCfg{};
+    bothCfg.EnableNvenc = true;
+    bothCfg.RequireNvenc = true;
+    bothCfg.MinNvencEncodedFrames = 50ULL;
+    bothCfg.EnableHardwareEncoder = true;
+    bothCfg.RequireHardwareEncoder = true;
+    bothCfg.MinHardwareEncodedFrames = 50ULL;
+    bothCfg.RequestedEncoderBackend = EncoderBackendKind::Nvenc;
+    bothCfg.RequireWidth = 1920U;
+    bothCfg.RequireHeight = 1080U;
+    const HostGateEvaluation nvBoth = EvaluateHostGates(
+        cCfg, cSnap, stimSnap, nvSnap, h264Snap, h264WorkerSnap, bothCfg, false, S_OK, S_OK, &nvencVeSnap);
+    EXPECT_TRUE(nvBoth.NvencOk);
+    EXPECT_TRUE(nvBoth.HardwareEncoderOk);
+    EXPECT_TRUE(nvBoth.ResolutionOk);
+    EXPECT_TRUE(nvBoth.OverallExitOk);
+
+    // 2. MF-HW satisfies ONLY generic hardware gate (not NVENC gate).
+    NvencMetricsSnapshot emptyNvSnap{};
+    VideoEncoderMetricsSnapshot mfHwVeSnap{};
+    mfHwVeSnap.ActiveBackend = EncoderBackendKind::MediaFoundationHardware;
+    mfHwVeSnap.Codec = VideoCodec::H264;
+    mfHwVeSnap.Adapter.VendorId = 0x1002U;
+    mfHwVeSnap.Adapter.IsSoftware = false;
+    mfHwVeSnap.HardwareEncoded = true;
+    mfHwVeSnap.GpuOnlyTransfer = true;
+    mfHwVeSnap.HardwareUrlPresent = true;
+    mfHwVeSnap.D3d11AwareVerified = true;
+    mfHwVeSnap.SoftwareFallbackUsed = false;
+    mfHwVeSnap.Initialized = true;
+    mfHwVeSnap.Width = 1920U;
+    mfHwVeSnap.Height = 1080U;
+    mfHwVeSnap.FramesSubmitted = 60ULL;
+    mfHwVeSnap.FramesEncoded = 60ULL;
+    mfHwVeSnap.TotalBitstreamBytes = 550000ULL;
+
+    HostGateConfig mfGenericCfg{};
+    mfGenericCfg.EnableNvenc = true;
+    mfGenericCfg.RequireNvenc = false;
+    mfGenericCfg.EnableHardwareEncoder = true;
+    mfGenericCfg.RequireHardwareEncoder = true;
+    mfGenericCfg.MinHardwareEncodedFrames = 50ULL;
+    mfGenericCfg.RequestedEncoderBackend = EncoderBackendKind::MediaFoundationHardware;
+    mfGenericCfg.RequireWidth = 1920U;
+    mfGenericCfg.RequireHeight = 1080U;
+    const HostGateEvaluation mfGenericEval = EvaluateHostGates(
+        cCfg, cSnap, stimSnap, emptyNvSnap, h264Snap, h264WorkerSnap, mfGenericCfg, false, S_OK, S_OK, &mfHwVeSnap);
+    EXPECT_TRUE(mfGenericEval.HardwareEncoderOk);
+    EXPECT_TRUE(mfGenericEval.NvencOk);
+    EXPECT_TRUE(mfGenericEval.ResolutionOk);
+    EXPECT_TRUE(mfGenericEval.OverallExitOk);
+
+    // 3. MF-HW fails --require-nvenc even if nvencSnap is empty or stale.
+    HostGateConfig mfWrongNvencCfg = mfGenericCfg;
+    mfWrongNvencCfg.RequireNvenc = true;
+    const HostGateEvaluation mfWrongNvencEval = EvaluateHostGates(
+        cCfg, cSnap, stimSnap, nvSnap, h264Snap, h264WorkerSnap, mfWrongNvencCfg, false, S_OK, S_OK, &mfHwVeSnap);
+    EXPECT_TRUE(!mfWrongNvencEval.NvencOk);
+    EXPECT_TRUE(!mfWrongNvencEval.OverallExitOk);
+
+    // 4. Software fallback / unverified async MFT / software adapter fail generic hardware gate.
+    VideoEncoderMetricsSnapshot swFallbackSnap = mfHwVeSnap;
+    swFallbackSnap.SoftwareFallbackUsed = true;
+    const HostGateEvaluation swFallbackEval = EvaluateHostGates(
+        cCfg, cSnap, stimSnap, emptyNvSnap, h264Snap, h264WorkerSnap, mfGenericCfg, false, S_OK, S_OK, &swFallbackSnap);
+    EXPECT_TRUE(!swFallbackEval.HardwareEncoderOk);
+    EXPECT_TRUE(!swFallbackEval.OverallExitOk);
+
+    VideoEncoderMetricsSnapshot notHwEncodedSnap = mfHwVeSnap;
+    notHwEncodedSnap.HardwareEncoded = false;
+    const HostGateEvaluation notHwEval = EvaluateHostGates(
+        cCfg, cSnap, stimSnap, emptyNvSnap, h264Snap, h264WorkerSnap, mfGenericCfg, false, S_OK, S_OK, &notHwEncodedSnap);
+    EXPECT_TRUE(!notHwEval.HardwareEncoderOk);
+    EXPECT_TRUE(!notHwEval.OverallExitOk);
+
+    VideoEncoderMetricsSnapshot unverifiedMftSnap = mfHwVeSnap;
+    unverifiedMftSnap.HardwareUrlPresent = false;
+    const HostGateEvaluation unverifiedMftEval = EvaluateHostGates(
+        cCfg, cSnap, stimSnap, emptyNvSnap, h264Snap, h264WorkerSnap, mfGenericCfg, false, S_OK, S_OK, &unverifiedMftSnap);
+    EXPECT_TRUE(!unverifiedMftEval.HardwareEncoderOk);
+    EXPECT_TRUE(!unverifiedMftEval.OverallExitOk);
+
+    VideoEncoderMetricsSnapshot swAdapterSnap = mfHwVeSnap;
+    swAdapterSnap.Adapter.IsSoftware = true;
+    const HostGateEvaluation swAdapterEval = EvaluateHostGates(
+        cCfg, cSnap, stimSnap, emptyNvSnap, h264Snap, h264WorkerSnap, mfGenericCfg, false, S_OK, S_OK, &swAdapterSnap);
+    EXPECT_TRUE(!swAdapterEval.HardwareEncoderOk);
+    EXPECT_TRUE(!swAdapterEval.OverallExitOk);
+
+    // 5. Legacy M2 10-arg NVENC gate semantics remain unchanged.
+    HostGateConfig legacyM2Cfg{};
+    legacyM2Cfg.EnableNvenc = true;
+    legacyM2Cfg.RequireNvenc = true;
+    legacyM2Cfg.MinNvencEncodedFrames = 50ULL;
+    legacyM2Cfg.MinNvencEncodeRatio = 0.9;
+    legacyM2Cfg.MaxNvencDropRatio = 0.05;
+    const HostGateEvaluation legacyPass = EvaluateHostGates(
+        cCfg, cSnap, stimSnap, nvSnap, h264Snap, h264WorkerSnap, legacyM2Cfg, false, S_OK, S_OK);
+    EXPECT_TRUE(legacyPass.NvencOk);
+    EXPECT_TRUE(legacyPass.HardwareEncoderOk);
+    EXPECT_TRUE(legacyPass.OverallExitOk);
+
+    NvencMetricsSnapshot droppedNvSnap = nvSnap;
+    droppedNvSnap.NvencDroppedFrames = 10ULL;
+    const HostGateEvaluation legacyFailDrop = EvaluateHostGates(
+        cCfg, cSnap, stimSnap, droppedNvSnap, h264Snap, h264WorkerSnap, legacyM2Cfg, false, S_OK, S_OK);
+    EXPECT_TRUE(!legacyFailDrop.NvencOk);
+    EXPECT_TRUE(!legacyFailDrop.OverallExitOk);
+}
+
 template <typename Fn>
 void
 RunTest(
@@ -1460,6 +1613,7 @@ main()
     RunTest("P0D_FinalConsolidationBeforeGateAndJson", RunP0DFinalConsolidationBeforeGateAndJson);
     RunTest("P0D_RealMftDecoderComAndMfThreadBalance", RunP0DRealMftDecoderComAndMfThreadBalance);
     RunTest("P0D_ExplicitSynchronousFallbackLifecycleBalanced", RunP0DExplicitSynchronousFallbackLifecycleBalanced);
+    RunTest("M3_HardwareEncoderAndNvencGateContracts", RunM3HardwareEncoderAndNvencGateContracts);
 
     std::printf("Summary: %d tests run, %d assertion failures.\n", g_TestsRun, g_TestsFailed);
     return (g_TestsFailed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
