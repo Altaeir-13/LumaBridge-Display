@@ -154,6 +154,35 @@ jobs:
             generate --library "$SO_PATH" --language kotlin --out-dir "$KT_OUT" --no-format
           test -s "$KT_OUT/uniffi/lumabridge_ffi/lumabridge_ffi.kt"
 
+      - name: Build Android App, Run JVM Unit Tests, and Package Debug APK (UniFFI Integrated)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/java/uniffi/lumabridge_ffi
+          cp core/target/aarch64-linux-android/release/liblumabridge_ffi.so android/app/src/main/jniLibs/arm64-v8a/liblumabridge_ffi.so
+          cp "$RUNNER_TEMP/kotlin-bindings/uniffi/lumabridge_ffi/lumabridge_ffi.kt" android/app/src/main/java/uniffi/lumabridge_ffi/lumabridge_ffi.kt
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "ANDROID_SDK_ROOT not found on runner." >&2
+            exit 1
+          fi
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          SDKMGR="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMGR" ]; then
+            SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null || true
+            "$SDKMGR" "platforms;android-36" "build-tools;35.0.0" >/dev/null
+          fi
+          chmod +x android/gradlew
+          (cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon)
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK_PATH"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/liblumabridge_ffi.so"
+          unzip -l "$APK_PATH" | grep -q "lib/arm64-v8a/libjnidispatch.so"
+
           {
             echo "## Linux Rust + Android ARM64 & UniFFI PoC Summary"
             echo ""
