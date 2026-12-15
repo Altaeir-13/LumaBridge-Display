@@ -2191,7 +2191,10 @@ wmain(
                             ++midSessionProtectedBlanksSent;
                         }
 #endif
-                        nvencEncoder.RequestForceIdrOnNextFrame();
+                        if (activeEncoder != nullptr)
+                        {
+                            activeEncoder->RequestForceIdr();
+                        }
                     }
                     continue;
                 }
@@ -2209,6 +2212,12 @@ wmain(
                     if (FAILED(mirrorSource.RecreateSession()))
                     {
                         Sleep(100);
+                    }
+                    if (multiGpuEncoder != nullptr)
+                    {
+                        multiGpuEncoder->Shutdown();
+                        multiGpuEncoder.reset();
+                        activeEncoder = nullptr;
                     }
                     nvencInitialized = false;
                     continue;
@@ -2229,28 +2238,62 @@ wmain(
                     if (!nvencInitialized || nvencBoundDevice != mDev ||
                         nvencWidth != frame.Width || nvencHeight != frame.Height)
                     {
-                        lumabridge::host::NvencEncoderConfig nvCfg{};
-                        nvCfg.Width = frame.Width;
-                        nvCfg.Height = frame.Height;
-                        nvCfg.TargetFps = stimulusFps;
-                        nvCfg.BitrateBps = nvencBitrateBps;
-                        nvCfg.MaxBitrateBps = (std::max)(nvencBitrateBps, nvencBitrateBps + nvencBitrateBps / 3U);
-                        nvCfg.GopLength = nvencGopLength;
-                        nvCfg.LowLatencyTuning = true;
-                        nvCfg.RepeatSpsPpsEveryIdr = true;
-                        nvCfg.ColorMode = nvencColorMode;
-                        nvencLastHr = (!nvencInitialized || nvencBoundDevice != mDev)
-                            ? nvencEncoder.Initialize(mDev, mCtx, nvCfg)
-                            : nvencEncoder.ReconstructSession(mDev, mCtx, &nvCfg);
-                        nvencInitialized = SUCCEEDED(nvencLastHr);
-                        nvencInitFatal = FAILED(nvencLastHr);
+                        if (!useMultiGpuPath)
+                        {
+                            lumabridge::host::NvencEncoderConfig nvCfg{};
+                            nvCfg.Width = frame.Width;
+                            nvCfg.Height = frame.Height;
+                            nvCfg.TargetFps = stimulusFps;
+                            nvCfg.BitrateBps = nvencBitrateBps;
+                            nvCfg.MaxBitrateBps = (std::max)(nvencBitrateBps, nvencBitrateBps + nvencBitrateBps / 3U);
+                            nvCfg.GopLength = nvencGopLength;
+                            nvCfg.LowLatencyTuning = true;
+                            nvCfg.RepeatSpsPpsEveryIdr = true;
+                            nvCfg.ColorMode = nvencColorMode;
+                            nvencLastHr = (!nvencInitialized || nvencBoundDevice != mDev)
+                                ? nvencEncoder.Initialize(mDev, mCtx, nvCfg)
+                                : nvencEncoder.ReconstructSession(mDev, mCtx, &nvCfg);
+                            activeEncoder = &nvencAdapter;
+                            nvencInitialized = SUCCEEDED(nvencLastHr);
+                            nvencInitFatal = FAILED(nvencLastHr);
+                        }
+                        else
+                        {
+                            lumabridge::host::VideoEncoderConfig veCfg{};
+                            veCfg.Width = frame.Width;
+                            veCfg.Height = frame.Height;
+                            veCfg.TargetFps = stimulusFps;
+                            veCfg.BitrateBps = nvencBitrateBps;
+                            veCfg.MaxBitrateBps = (std::max)(nvencBitrateBps, nvencBitrateBps + nvencBitrateBps / 3U);
+                            veCfg.GopLength = nvencGopLength;
+                            veCfg.Codec = requestedCodec;
+                            veCfg.RequestedBackend = requestedEncoderBackend;
+                            veCfg.FallbackPolicy = encoderFallbackPolicy;
+                            veCfg.LowLatencyTuning = true;
+                            veCfg.RepeatSpsPpsEveryIdr = true;
+                            veCfg.ColorMode = nvencColorMode;
+                            if (multiGpuEncoder != nullptr)
+                            {
+                                multiGpuEncoder->Shutdown();
+                                multiGpuEncoder.reset();
+                            }
+                            multiGpuEncoder = lumabridge::host::CreateAndInitializeVideoEncoder(
+                                mDev,
+                                mCtx,
+                                veCfg,
+                                nullptr,
+                                &nvencLastHr);
+                            activeEncoder = multiGpuEncoder.get();
+                            nvencInitialized = (multiGpuEncoder != nullptr);
+                            nvencInitFatal = !nvencInitialized;
+                        }
                         nvencBoundDevice = mDev;
                         nvencWidth = frame.Width;
                         nvencHeight = frame.Height;
                     }
-                    if (nvencInitialized)
+                    if (nvencInitialized && activeEncoder != nullptr)
                     {
-                        if (SUCCEEDED(nvencEncoder.EncodeGpuTexture(
+                        if (SUCCEEDED(activeEncoder->EncodeGpuTexture(
                                 frame.GpuTexture.Get(),
                                 frame.FrameSequence,
                                 static_cast<uint32_t>(frame.FrameSequence),
@@ -2259,7 +2302,7 @@ wmain(
                                 frame.QpcFrequency)))
                         {
                             lumabridge::host::EncodedFramePacket pkt{};
-                            while (nvencEncoder.TryPopEncodedFrame(pkt))
+                            while (activeEncoder->TryPopEncodedFrame(pkt))
                             {
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
                                 if (lanStreamer.IsRunning())
@@ -2272,11 +2315,11 @@ wmain(
                                         &remoteForceIdr, &newBitrateBps, &remoteClosed);
                                     if (remoteForceIdr)
                                     {
-                                        nvencEncoder.RequestForceIdrOnNextFrame();
+                                        activeEncoder->RequestForceIdr();
                                     }
                                     if (newBitrateBps >= 1000000U)
                                     {
-                                        (void)nvencEncoder.UpdateDynamicBitrate(newBitrateBps);
+                                        (void)activeEncoder->SetTargetBitrateBps(newBitrateBps);
                                     }
                                     if (remoteClosed)
                                     {
