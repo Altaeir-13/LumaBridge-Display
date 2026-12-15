@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+APP_HOME=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+WRAPPER_JAR="$APP_HOME/gradle/wrapper/gradle-wrapper.jar"
+WRAPPER_URL="https://raw.githubusercontent.com/gradle/gradle/v8.13.0/gradle/wrapper/gradle-wrapper.jar"
+WRAPPER_SHA256="81a82aaea5abcc8ff68b3dfcb58b3c3c429378efd98e7433460610fecd7ae45f"
+
+if [ ! -f "$WRAPPER_JAR" ]; then
+    mkdir -p "$(dirname -- "$WRAPPER_JAR")"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$WRAPPER_URL" -o "$WRAPPER_JAR"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$WRAPPER_JAR" "$WRAPPER_URL"
+    else
+        echo "ERROR: curl or wget is required to bootstrap gradle-wrapper.jar." >&2
+        exit 1
+    fi
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_SHA=$(sha256sum "$WRAPPER_JAR" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL_SHA=$(shasum -a 256 "$WRAPPER_JAR" | awk '{print $1}')
+else
+    echo "ERROR: sha256sum or shasum is required to verify gradle-wrapper.jar." >&2
+    exit 1
+fi
+
+if [ "$ACTUAL_SHA" != "$WRAPPER_SHA256" ]; then
+    rm -f "$WRAPPER_JAR"
+    echo "ERROR: gradle-wrapper.jar SHA-256 mismatch (got $ACTUAL_SHA, expected $WRAPPER_SHA256)." >&2
+    exit 1
+fi
+
+JAVACMD="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+exec "$JAVACMD" -Xmx64m -Xms64m "-Dorg.gradle.appname=gradlew" -classpath "$WRAPPER_JAR" org.gradle.wrapper.GradleWrapperMain "$@"

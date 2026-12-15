@@ -1,0 +1,8 @@
+.gradle/
+build/
+app/build/
+app/src/main/jniLibs/
+app/src/main/java/uniffi/
+gradle/wrapper/gradle-wrapper.jar
+*.iml
+local.properties
