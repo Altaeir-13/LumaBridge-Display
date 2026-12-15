@@ -201,7 +201,12 @@ exit 0
     return env, fw_state, rx_sha, ffi_sha
 
 
-def run_fish_in_pty(cmd: list[str], env: dict[str, str], send_signal: int | None = None) -> tuple[int, str]:
+def run_fish_in_pty(
+    cmd: list[str],
+    env: dict[str, str],
+    send_signal: int | None = None,
+    wait_for_text: str | None = None,
+) -> tuple[int, str]:
     master_fd, slave_fd = pty.openpty()
     proc = subprocess.Popen(
         cmd,
@@ -217,9 +222,13 @@ def run_fish_in_pty(cmd: list[str], env: dict[str, str], send_signal: int | None
     sent_sig = False
     t0 = time.monotonic()
     while True:
-        if send_signal is not None and not sent_sig and (time.monotonic() - t0) > 0.35:
-            os.killpg(proc.pid, send_signal)
-            sent_sig = True
+        if send_signal is not None and not sent_sig:
+            elapsed = time.monotonic() - t0
+            ready_by_text = wait_for_text is not None and wait_for_text.encode("utf-8") in b"".join(chunks)
+            ready_by_time = (wait_for_text is None and elapsed > 0.35) or (elapsed > 3.0)
+            if ready_by_text or ready_by_time:
+                os.killpg(proc.pid, send_signal)
+                sent_sig = True
         rlist, _, _ = select.select([master_fd], [], [], 0.05)
         if master_fd in rlist:
             try:
@@ -476,6 +485,7 @@ def main() -> int:
             ],
             env,
             send_signal=signal.SIGTERM,
+            wait_for_text="Launching receiver",
         )
         assert rc != 0
         state = json.loads(fw_state.read_text(encoding="utf-8"))
