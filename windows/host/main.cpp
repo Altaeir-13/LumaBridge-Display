@@ -6,6 +6,7 @@
 #include "NvencH264Encoder.h"
 #include "VideoEncoderFactory.h"
 #include "VirtualDisplayStimulus.h"
+#include "WindowsMirrorSource.h"
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
 #include "FfiPocAdapter.h"
 #include "M2LanStreamer.h"
@@ -195,6 +196,11 @@ PrintUsage()
         "  --reconnect                      Automatically reconnect on disconnect/idle loss\n"
         "  --transport <gpu|cpu|auto>       Transport preference (default: auto)\n"
         "  --require-gpu-shared             Require GPU shared texture transport without CPU fallback\n"
+        "  --source-mode <extend|mirror>    Capture source mode (default: extend; mirror needs no IddCx driver)\n"
+        "  --mirror-monitor <index>         Monitor index for --source-mode mirror (default: 0)\n"
+        "  --mirror-list-monitors           List eligible desktop monitors for mirroring and exit\n"
+        "  --mirror-capture-selftest        Verify continuous monitor mirroring + isolated WGC window capture\n"
+        "  --mirror-window-hwnd <hex>       Optional HWND target for --source-mode mirror\n"
         "  --nvenc                          Encode incoming GPU frames to H.264 via NVENC\n"
         "  --require-nvenc                  Require active NVENC H.264 output for success exit code\n"
         "  --nvenc-bitrate-bps <bps>        NVENC CBR bitrate in bps (default: 15000000)\n"
@@ -620,7 +626,8 @@ WriteJsonSummary(
     uint32_t midSessionProtectedBlanksSent,
     uint32_t midSessionProtectedBlankRequestedAtMs,
     uint32_t midSessionProtectedBlankHoldMs,
-    const lumabridge::host::VideoEncoderMetricsSnapshot* videoEncoderSnap = nullptr
+    const lumabridge::host::VideoEncoderMetricsSnapshot* videoEncoderSnap = nullptr,
+    const lumabridge::host::MirrorSourceMetricsSnapshot* mirrorSnap = nullptr
     )
 {
     if (jsonPath.empty())
@@ -1042,6 +1049,28 @@ WriteJsonSummary(
             << "    \"LastHResult\": \"" << veHrBuf << "\"\n"
             << "  },\n";
     }
+    if (mirrorSnap != nullptr)
+    {
+        out << "  \"CaptureSource\": {\n"
+            << "    \"Mode\": \"Mirror\",\n"
+            << "    \"IsRealDesktopExtension\": false,\n"
+            << "    \"CaptureApi\": \"" << EscapeJsonString(mirrorSnap->CaptureApiName) << "\",\n"
+            << "    \"Width\": " << mirrorSnap->Width << ",\n"
+            << "    \"Height\": " << mirrorSnap->Height << ",\n"
+            << "    \"RotationDeg\": " << mirrorSnap->RotationDeg << ",\n"
+            << "    \"FramesAcquired\": " << mirrorSnap->FramesAcquired << ",\n"
+            << "    \"ProtectedBlanksTriggered\": " << mirrorSnap->ProtectedBlanksTriggered << ",\n"
+            << "    \"SessionRecreations\": " << mirrorSnap->SessionRecreations << ",\n"
+            << "    \"ResolutionOrRotationChanges\": " << mirrorSnap->ResolutionOrRotationChanges << "\n"
+            << "  },\n";
+    }
+    else
+    {
+        out << "  \"CaptureSource\": {\n"
+            << "    \"Mode\": \"Extend\",\n"
+            << "    \"IsRealDesktopExtension\": true\n"
+            << "  },\n";
+    }
     out << "  \"SummaryComplete\": true\n"
         << "}\n";
 
@@ -1066,6 +1095,10 @@ wmain(
     uint32_t stimulusFps = 60U;
     bool quiet = false;
     bool requireGpuShared = false;
+    lumabridge::host::CaptureSourceMode sourceMode = lumabridge::host::CaptureSourceMode::Extend;
+    lumabridge::host::MirrorSourceConfig mirrorConfig{};
+    bool mirrorListMonitors = false;
+    bool mirrorCaptureSelftest = false;
     bool enableNvenc = false;
     bool requireNvenc = false;
     uint32_t nvencBitrateBps = 15000000U;
@@ -1221,6 +1254,52 @@ wmain(
             requireGpuShared = true;
             config.TransportPreference = lumabridge::host::HostTransportPreference::GpuSharedOnly;
             config.AllowCpuFallback = false;
+        }
+        else if (arg == L"--source-mode" && (i + 1) < argc)
+        {
+            const std::wstring mArg = argv[++i];
+            if (mArg == L"extend" || mArg == L"EXTEND")
+            {
+                sourceMode = lumabridge::host::CaptureSourceMode::Extend;
+            }
+            else if (mArg == L"mirror" || mArg == L"MIRROR")
+            {
+                sourceMode = lumabridge::host::CaptureSourceMode::Mirror;
+            }
+            else
+            {
+                std::fprintf(stderr, "Invalid --source-mode value (expected extend|mirror).\n");
+                return EXIT_FAILURE;
+            }
+        }
+        else if (arg == L"--mirror-monitor" && (i + 1) < argc)
+        {
+            uint64_t val = 0ULL;
+            if (!ParseUnsigned64(argv[++i], val) || val > 64ULL)
+            {
+                std::fprintf(stderr, "Invalid --mirror-monitor index.\n");
+                return EXIT_FAILURE;
+            }
+            mirrorConfig.MonitorIndex = static_cast<uint32_t>(val);
+        }
+        else if (arg == L"--mirror-list-monitors")
+        {
+            mirrorListMonitors = true;
+        }
+        else if (arg == L"--mirror-capture-selftest")
+        {
+            mirrorCaptureSelftest = true;
+        }
+        else if (arg == L"--mirror-window-hwnd" && (i + 1) < argc)
+        {
+            uint64_t val = 0ULL;
+            if (!ParseUnsigned64(argv[++i], val) || val == 0ULL)
+            {
+                std::fprintf(stderr, "Invalid --mirror-window-hwnd value.\n");
+                return EXIT_FAILURE;
+            }
+            mirrorConfig.TargetKind = lumabridge::host::MirrorTargetKind::Window;
+            mirrorConfig.TargetHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(val));
         }
         else if (arg == L"--nvenc")
         {
@@ -1555,6 +1634,192 @@ wmain(
         }
     }
 
+    if (mirrorListMonitors)
+    {
+        lumabridge::host::WindowsMirrorSource probeSource;
+        std::vector<lumabridge::host::MirrorMonitorDescriptor> monitors;
+        const HRESULT enumHr = probeSource.EnumerateMonitors(monitors, false);
+        if (FAILED(enumHr))
+        {
+            std::fprintf(stderr, "[LB-HOST] Failed enumerating monitors (hr=0x%08lX).\n", static_cast<unsigned long>(enumHr));
+            return EXIT_FAILURE;
+        }
+        for (size_t idx = 0U; idx < monitors.size(); ++idx)
+        {
+            const auto& m = monitors[idx];
+            std::printf(
+                "[MONITOR %zu] device=%s %ux%u rot=%u primary=%u lumabridgeVirtual=%u adapter=\"%s\"\n",
+                idx,
+                NarrowAsciiFromWide(m.DeviceName.c_str()).c_str(),
+                m.Width,
+                m.Height,
+                m.RotationDeg,
+                m.IsPrimary ? 1U : 0U,
+                m.IsLumaBridgeVirtualDisplay ? 1U : 0U,
+                m.AdapterDescription.c_str());
+        }
+        return EXIT_SUCCESS;
+    }
+
+    if (mirrorCaptureSelftest)
+    {
+        DWORD sessionId = 0U;
+        (void)ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
+        wchar_t winstaName[128]{};
+        DWORD needed = 0U;
+        if (HWINSTA winsta = GetProcessWindowStation())
+        {
+            (void)GetUserObjectInformationW(winsta, UOI_NAME, winstaName, sizeof(winstaName), &needed);
+        }
+
+        // Create a live painted test window on the interactive desktop so both DXGI monitor
+        // duplication and isolated WGC window capture have active frames to acquire.
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = CreateSolidBrush(RGB(24, 96, 180));
+        wc.lpszClassName = L"LumaBridgeMirrorSelftestWnd";
+        (void)RegisterClassW(&wc);
+        HWND testWnd = CreateWindowExW(
+            0,
+            wc.lpszClassName,
+            L"LumaBridge Mirror Selftest",
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            80,
+            80,
+            640,
+            360,
+            nullptr,
+            nullptr,
+            wc.hInstance,
+            nullptr);
+        if (testWnd == nullptr)
+        {
+            std::fprintf(stderr, "[MIRROR-SELFTEST] Failed creating test window (err=%lu).\n", GetLastError());
+            return EXIT_FAILURE;
+        }
+        ShowWindow(testWnd, SW_SHOW);
+        UpdateWindow(testWnd);
+
+        auto pumpMessages = [&]() {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        lumabridge::host::WindowsMirrorSource monSource;
+        lumabridge::host::MirrorSourceConfig monCfg{};
+        monCfg.TargetKind = lumabridge::host::MirrorTargetKind::Monitor;
+        monCfg.MonitorIndex = mirrorConfig.MonitorIndex;
+        monCfg.AcquireTimeoutMs = 32U;
+        const HRESULT monInitHr = monSource.Initialize(monCfg);
+        if (FAILED(monInitHr))
+        {
+            DestroyWindow(testWnd);
+            std::fprintf(stderr, "[MIRROR-SELFTEST] Monitor Initialize failed (hr=0x%08lX).\n",
+                         static_cast<unsigned long>(monInitHr));
+            return EXIT_FAILURE;
+        }
+
+        uint32_t monAcquired = 0U;
+        uint32_t monW = 0U;
+        uint32_t monH = 0U;
+        for (int iter = 0; iter < 60; ++iter)
+        {
+            pumpMessages();
+            InvalidateRect(testWnd, nullptr, TRUE);
+            UpdateWindow(testWnd);
+            const auto fr = monSource.AcquireNextFrame();
+            if (fr.Status == lumabridge::host::MirrorFrameStatus::Acquired && fr.GpuTexture != nullptr)
+            {
+                ++monAcquired;
+                monW = fr.Width;
+                monH = fr.Height;
+            }
+            if (monAcquired >= 15U && iter >= 20)
+            {
+                break;
+            }
+            Sleep(16);
+        }
+        const auto monMetrics = monSource.GetMirrorMetricsSnapshot();
+        monSource.Shutdown();
+
+        lumabridge::host::WindowsMirrorSource wgcSource;
+        lumabridge::host::MirrorSourceConfig wgcCfg{};
+        wgcCfg.TargetKind = lumabridge::host::MirrorTargetKind::Window;
+        wgcCfg.TargetHwnd = testWnd;
+        wgcCfg.AcquireTimeoutMs = 50U;
+        const HRESULT wgcInitHr = wgcSource.Initialize(wgcCfg);
+        if (FAILED(wgcInitHr))
+        {
+            DestroyWindow(testWnd);
+            std::fprintf(stderr, "[MIRROR-SELFTEST] WGC Window Initialize failed (hr=0x%08lX).\n",
+                         static_cast<unsigned long>(wgcInitHr));
+            return EXIT_FAILURE;
+        }
+
+        uint32_t wgcAcquired = 0U;
+        uint32_t wgcW = 0U;
+        uint32_t wgcH = 0U;
+        for (int iter = 0; iter < 40 && wgcAcquired < 5U; ++iter)
+        {
+            pumpMessages();
+            InvalidateRect(testWnd, nullptr, TRUE);
+            UpdateWindow(testWnd);
+            const auto fr = wgcSource.AcquireNextFrame();
+            if (fr.Status == lumabridge::host::MirrorFrameStatus::Acquired && fr.GpuTexture != nullptr)
+            {
+                ++wgcAcquired;
+                wgcW = fr.Width;
+                wgcH = fr.Height;
+            }
+            Sleep(20);
+        }
+        const auto wgcMetrics = wgcSource.GetMirrorMetricsSnapshot();
+
+        // Destroy window and verify fail-closed ProtectedBlank with null texture.
+        DestroyWindow(testWnd);
+        pumpMessages();
+        const auto closedFrame = wgcSource.AcquireNextFrame();
+        const bool blankOnClose =
+            (closedFrame.Status == lumabridge::host::MirrorFrameStatus::ProtectedBlankRequired) &&
+            (closedFrame.GpuTexture == nullptr);
+        wgcSource.Shutdown();
+        if (wc.hbrBackground != nullptr)
+        {
+            DeleteObject(wc.hbrBackground);
+        }
+        (void)UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+        std::printf(
+            "[MIRROR-SELFTEST] session=%lu winsta=%s monApi=%s monFrames=%u monSize=%ux%u "
+            "wgcApi=%s wgcFrames=%u wgcSize=%ux%u blankOnClose=%u isExtend=%u\n",
+            static_cast<unsigned long>(sessionId),
+            NarrowAsciiFromWide(winstaName).c_str(),
+            monMetrics.CaptureApiName.c_str(),
+            monAcquired,
+            monW,
+            monH,
+            wgcMetrics.CaptureApiName.c_str(),
+            wgcAcquired,
+            wgcW,
+            wgcH,
+            blankOnClose ? 1U : 0U,
+            (monMetrics.IsRealDesktopExtension || wgcMetrics.IsRealDesktopExtension) ? 1U : 0U);
+
+        if (monAcquired < 5U || wgcAcquired < 1U || !blankOnClose ||
+            monMetrics.IsRealDesktopExtension || wgcMetrics.IsRealDesktopExtension ||
+            wgcMetrics.CaptureApiName != "WindowsGraphicsCapture")
+        {
+            return EXIT_FAILURE;
+        }
+        return EXIT_SUCCESS;
+    }
+
     if (!hasExplicitMinFrames && config.MaxFrames > 0ULL && config.MaxDurationMs == 0U)
     {
         config.RequireFrameTarget = true;
@@ -1868,7 +2133,220 @@ wmain(
     uint64_t midSessionBlankReleaseQpc = 0ULL;
 #endif
 
-    const HRESULT runHr = consumer.RunLoop(
+    lumabridge::host::WindowsMirrorSource mirrorSource;
+    bool hasMirrorSnap = false;
+    lumabridge::host::MirrorSourceMetricsSnapshot mirrorSnap{};
+    HRESULT runHr = S_OK;
+    lumabridge::host::HostConsumerMetricsSnapshot metrics{};
+
+    if (sourceMode == lumabridge::host::CaptureSourceMode::Mirror)
+    {
+        mirrorConfig.AcquireTimeoutMs = 16U;
+        runHr = mirrorSource.Initialize(mirrorConfig);
+        if (FAILED(runHr))
+        {
+            std::fprintf(
+                stderr,
+                "[LB-HOST] WindowsMirrorSource::Initialize failed (hr=0x%08lX).\n",
+                static_cast<unsigned long>(runHr));
+        }
+        else
+        {
+            const uint64_t mirrorStartQpc = QueryHostQpcNow();
+            const uint64_t qpcFreqSafe = (hostQpcFreq > 0ULL) ? hostQpcFreq : 10000000ULL;
+            bool mirrorBlankActive = false;
+            uint64_t framesCaptured = 0ULL;
+
+            while (WaitForSingleObject(stopEvent, 0U) != WAIT_OBJECT_0)
+            {
+                if (config.MaxFrames > 0ULL && framesCaptured >= config.MaxFrames)
+                {
+                    break;
+                }
+                if (config.MaxDurationMs > 0U)
+                {
+                    const uint64_t elapsedMs =
+                        ((QueryHostQpcNow() - mirrorStartQpc) * 1000ULL) / qpcFreqSafe;
+                    if (elapsedMs >= static_cast<uint64_t>(config.MaxDurationMs))
+                    {
+                        break;
+                    }
+                }
+
+                const lumabridge::host::MirrorFrameResult frame = mirrorSource.AcquireNextFrame();
+                if (frame.Status == lumabridge::host::MirrorFrameStatus::TimeoutNoNewFrame)
+                {
+                    continue;
+                }
+                if (frame.Status == lumabridge::host::MirrorFrameStatus::ProtectedBlankRequired)
+                {
+                    if (!mirrorBlankActive)
+                    {
+                        mirrorBlankActive = true;
+#ifdef LUMABRIDGE_ENABLE_FFI_POC
+                        if (lanStreamer.IsRunning())
+                        {
+                            const uint64_t nowUs = ((QueryHostQpcNow() - lanStartQpc) * 1000000ULL) / qpcFreqSafe;
+                            (void)lanStreamer.SendProtectedBlank(nowUs);
+                            ++midSessionProtectedBlanksSent;
+                        }
+#endif
+                        if (activeEncoder != nullptr)
+                        {
+                            activeEncoder->RequestForceIdr();
+                        }
+                    }
+                    continue;
+                }
+                if (frame.Status == lumabridge::host::MirrorFrameStatus::ModeOrTopologyChanged ||
+                    frame.Status == lumabridge::host::MirrorFrameStatus::DeviceLost)
+                {
+#ifdef LUMABRIDGE_ENABLE_FFI_POC
+                    if (lanStreamer.IsRunning())
+                    {
+                        const uint64_t nowUs = ((QueryHostQpcNow() - lanStartQpc) * 1000000ULL) / qpcFreqSafe;
+                        (void)lanStreamer.SendProtectedBlank(nowUs);
+                        ++midSessionProtectedBlanksSent;
+                    }
+#endif
+                    if (FAILED(mirrorSource.RecreateSession()))
+                    {
+                        Sleep(100);
+                    }
+                    if (multiGpuEncoder != nullptr)
+                    {
+                        multiGpuEncoder->Shutdown();
+                        multiGpuEncoder.reset();
+                        activeEncoder = nullptr;
+                    }
+                    nvencInitialized = false;
+                    continue;
+                }
+                if (frame.Status != lumabridge::host::MirrorFrameStatus::Acquired || frame.GpuTexture == nullptr)
+                {
+                    runHr = E_FAIL;
+                    break;
+                }
+
+                mirrorBlankActive = false;
+                ++framesCaptured;
+
+                ID3D11Device* mDev = mirrorSource.GetD3d11Device();
+                ID3D11DeviceContext* mCtx = mirrorSource.GetD3d11Context();
+                if (enableNvenc && mDev != nullptr && mCtx != nullptr)
+                {
+                    if (!nvencInitialized || nvencBoundDevice != mDev ||
+                        nvencWidth != frame.Width || nvencHeight != frame.Height)
+                    {
+                        if (!useMultiGpuPath)
+                        {
+                            lumabridge::host::NvencEncoderConfig nvCfg{};
+                            nvCfg.Width = frame.Width;
+                            nvCfg.Height = frame.Height;
+                            nvCfg.TargetFps = stimulusFps;
+                            nvCfg.BitrateBps = nvencBitrateBps;
+                            nvCfg.MaxBitrateBps = (std::max)(nvencBitrateBps, nvencBitrateBps + nvencBitrateBps / 3U);
+                            nvCfg.GopLength = nvencGopLength;
+                            nvCfg.LowLatencyTuning = true;
+                            nvCfg.RepeatSpsPpsEveryIdr = true;
+                            nvCfg.ColorMode = nvencColorMode;
+                            nvencLastHr = (!nvencInitialized || nvencBoundDevice != mDev)
+                                ? nvencEncoder.Initialize(mDev, mCtx, nvCfg)
+                                : nvencEncoder.ReconstructSession(mDev, mCtx, &nvCfg);
+                            activeEncoder = &nvencAdapter;
+                            nvencInitialized = SUCCEEDED(nvencLastHr);
+                            nvencInitFatal = FAILED(nvencLastHr);
+                        }
+                        else
+                        {
+                            lumabridge::host::VideoEncoderConfig veCfg{};
+                            veCfg.Width = frame.Width;
+                            veCfg.Height = frame.Height;
+                            veCfg.TargetFps = stimulusFps;
+                            veCfg.BitrateBps = nvencBitrateBps;
+                            veCfg.MaxBitrateBps = (std::max)(nvencBitrateBps, nvencBitrateBps + nvencBitrateBps / 3U);
+                            veCfg.GopLength = nvencGopLength;
+                            veCfg.Codec = requestedCodec;
+                            veCfg.RequestedBackend = requestedEncoderBackend;
+                            veCfg.FallbackPolicy = encoderFallbackPolicy;
+                            veCfg.LowLatencyTuning = true;
+                            veCfg.RepeatSpsPpsEveryIdr = true;
+                            veCfg.ColorMode = nvencColorMode;
+                            if (multiGpuEncoder != nullptr)
+                            {
+                                multiGpuEncoder->Shutdown();
+                                multiGpuEncoder.reset();
+                            }
+                            multiGpuEncoder = lumabridge::host::CreateAndInitializeVideoEncoder(
+                                mDev,
+                                mCtx,
+                                veCfg,
+                                nullptr,
+                                &nvencLastHr);
+                            activeEncoder = multiGpuEncoder.get();
+                            nvencInitialized = (multiGpuEncoder != nullptr);
+                            nvencInitFatal = !nvencInitialized;
+                        }
+                        nvencBoundDevice = mDev;
+                        nvencWidth = frame.Width;
+                        nvencHeight = frame.Height;
+                    }
+                    if (nvencInitialized && activeEncoder != nullptr)
+                    {
+                        if (SUCCEEDED(activeEncoder->EncodeGpuTexture(
+                                frame.GpuTexture.Get(),
+                                frame.FrameSequence,
+                                static_cast<uint32_t>(frame.FrameSequence),
+                                frame.CaptureQpcTime,
+                                frame.CaptureQpcTime,
+                                frame.QpcFrequency)))
+                        {
+                            lumabridge::host::EncodedFramePacket pkt{};
+                            while (activeEncoder->TryPopEncodedFrame(pkt))
+                            {
+#ifdef LUMABRIDGE_ENABLE_FFI_POC
+                                if (lanStreamer.IsRunning())
+                                {
+                                    bool remoteForceIdr = false;
+                                    uint32_t newBitrateBps = 0U;
+                                    bool remoteClosed = false;
+                                    (void)lanStreamer.SubmitEncodedPacket(
+                                        pkt, hostQpcFreq, lanStartQpc,
+                                        &remoteForceIdr, &newBitrateBps, &remoteClosed);
+                                    if (remoteForceIdr)
+                                    {
+                                        activeEncoder->RequestForceIdr();
+                                    }
+                                    if (newBitrateBps >= 1000000U)
+                                    {
+                                        (void)activeEncoder->SetTargetBitrateBps(newBitrateBps);
+                                    }
+                                    if (remoteClosed)
+                                    {
+                                        (void)SetEvent(stopEvent);
+                                    }
+                                }
+#endif
+                                if (verifyH264Decode)
+                                {
+                                    (void)asyncH264Worker.Enqueue(std::move(pkt));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        metrics = mirrorSource.GetMetricsSnapshot();
+        metrics.FrameTargetReached = (config.MaxFrames > 0ULL && metrics.FramesValid >= config.MaxFrames);
+        metrics.DurationTargetReached = (config.MaxDurationMs > 0U &&
+            metrics.TotalConnectedDurationUs >= static_cast<uint64_t>(config.MaxDurationMs) * 1000ULL);
+        mirrorSnap = mirrorSource.GetMirrorMetricsSnapshot();
+        hasMirrorSnap = true;
+    }
+    else
+    {
+    runHr = consumer.RunLoop(
         stopEvent,
         [quiet,
          &consumer,
@@ -2225,8 +2703,8 @@ wmain(
                 }
             }
         });
-
-    const lumabridge::host::HostConsumerMetricsSnapshot metrics = consumer.GetMetricsSnapshot();
+    metrics = consumer.GetMetricsSnapshot();
+    }
 
     lumabridge::host::EncodedFramePacket remainingPkt{};
     while (activeEncoder != nullptr && activeEncoder->TryPopEncodedFrame(remainingPkt))
@@ -2291,6 +2769,7 @@ wmain(
         multiGpuEncoder.reset();
     }
     nvencEncoder.Shutdown();
+    mirrorSource.Shutdown();
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
     if (lanStreamer.IsRunning())
     {
@@ -2331,7 +2810,8 @@ wmain(
         midSessionProtectedBlanksSent,
         lanProtectedBlankAtMs,
         lanProtectedBlankHoldMs,
-        hasVideoEncoderSnap ? &videoEncoderSnap : nullptr);
+        hasVideoEncoderSnap ? &videoEncoderSnap : nullptr,
+        hasMirrorSnap ? &mirrorSnap : nullptr);
 
     std::printf(
         "[LB-HOST] Summary: hr=0x%08lX exit=%s normal=%u healthy=%u qpcOk=%u durOk=%u session=%llu serverPid=%u connects=%llu reconnects=%llu "
