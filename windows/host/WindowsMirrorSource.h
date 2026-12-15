@@ -230,6 +230,37 @@ private:
     DXGI_FORMAT m_format{DXGI_FORMAT_UNKNOWN};
 };
 
+class WgcWindowCaptureBackend final : public IMirrorDuplicationBackend
+{
+public:
+    WgcWindowCaptureBackend() noexcept;
+    ~WgcWindowCaptureBackend() noexcept override;
+
+    HRESULT EnumerateMonitors(
+        std::vector<MirrorMonitorDescriptor>& outMonitors) noexcept override;
+
+    HRESULT CreateSession(
+        const MirrorSourceConfig& config,
+        MirrorMonitorDescriptor& outActiveMonitor,
+        Microsoft::WRL::ComPtr<ID3D11Device>& outDevice,
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext>& outContext) noexcept override;
+
+    HRESULT AcquireNextFrame(
+        uint32_t timeoutMs,
+        bool includeCursor,
+        MirrorBackendFrame& outFrame) noexcept override;
+
+    void DestroySession() noexcept override;
+
+    bool IsWindowTargetProtectedOrUnavailable(
+        HWND hwnd,
+        bool& outProtectedContent) noexcept override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
 /// Windows desktop mirroring source (MIRROR mode) operating independently of LumaBridgeIddDriver.
 class WindowsMirrorSource final : public IVideoFrameSource
 {
@@ -259,6 +290,8 @@ public:
 private:
     mutable std::mutex m_mutex{};
     std::unique_ptr<IMirrorDuplicationBackend> m_backend{};
+    std::unique_ptr<IMirrorDuplicationBackend> m_windowBackend{};
+    bool m_useCustomBackend{false};
     MirrorSourceConfig m_config{};
     MirrorMonitorDescriptor m_activeMonitor{};
     Microsoft::WRL::ComPtr<ID3D11Device> m_device{};

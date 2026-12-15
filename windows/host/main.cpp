@@ -197,6 +197,7 @@ PrintUsage()
         "  --source-mode <extend|mirror>    Capture source mode (default: extend; mirror needs no IddCx driver)\n"
         "  --mirror-monitor <index>         Monitor index for --source-mode mirror (default: 0)\n"
         "  --mirror-list-monitors           List eligible desktop monitors for mirroring and exit\n"
+        "  --mirror-capture-selftest        Verify continuous monitor mirroring + isolated WGC window capture\n"
         "  --mirror-window-hwnd <hex>       Optional HWND target for --source-mode mirror\n"
         "  --nvenc                          Encode incoming GPU frames to H.264 via NVENC\n"
         "  --require-nvenc                  Require active NVENC H.264 output for success exit code\n"
@@ -1064,6 +1065,7 @@ wmain(
     lumabridge::host::CaptureSourceMode sourceMode = lumabridge::host::CaptureSourceMode::Extend;
     lumabridge::host::MirrorSourceConfig mirrorConfig{};
     bool mirrorListMonitors = false;
+    bool mirrorCaptureSelftest = false;
     bool enableNvenc = false;
     bool requireNvenc = false;
     uint32_t nvencBitrateBps = 15000000U;
@@ -1244,6 +1246,10 @@ wmain(
         else if (arg == L"--mirror-list-monitors")
         {
             mirrorListMonitors = true;
+        }
+        else if (arg == L"--mirror-capture-selftest")
+        {
+            mirrorCaptureSelftest = true;
         }
         else if (arg == L"--mirror-window-hwnd" && (i + 1) < argc)
         {
@@ -1563,6 +1569,165 @@ wmain(
                 m.IsPrimary ? 1U : 0U,
                 m.IsLumaBridgeVirtualDisplay ? 1U : 0U,
                 m.AdapterDescription.c_str());
+        }
+        return EXIT_SUCCESS;
+    }
+
+    if (mirrorCaptureSelftest)
+    {
+        DWORD sessionId = 0U;
+        (void)ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
+        wchar_t winstaName[128]{};
+        DWORD needed = 0U;
+        if (HWINSTA winsta = GetProcessWindowStation())
+        {
+            (void)GetUserObjectInformationW(winsta, UOI_NAME, winstaName, sizeof(winstaName), &needed);
+        }
+
+        // Create a live painted test window on the interactive desktop so both DXGI monitor
+        // duplication and isolated WGC window capture have active frames to acquire.
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = CreateSolidBrush(RGB(24, 96, 180));
+        wc.lpszClassName = L"LumaBridgeMirrorSelftestWnd";
+        (void)RegisterClassW(&wc);
+        HWND testWnd = CreateWindowExW(
+            0,
+            wc.lpszClassName,
+            L"LumaBridge Mirror Selftest",
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            80,
+            80,
+            640,
+            360,
+            nullptr,
+            nullptr,
+            wc.hInstance,
+            nullptr);
+        if (testWnd == nullptr)
+        {
+            std::fprintf(stderr, "[MIRROR-SELFTEST] Failed creating test window (err=%lu).\n", GetLastError());
+            return EXIT_FAILURE;
+        }
+        ShowWindow(testWnd, SW_SHOW);
+        UpdateWindow(testWnd);
+
+        auto pumpMessages = [&]() {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        lumabridge::host::WindowsMirrorSource monSource;
+        lumabridge::host::MirrorSourceConfig monCfg{};
+        monCfg.TargetKind = lumabridge::host::MirrorTargetKind::Monitor;
+        monCfg.MonitorIndex = mirrorConfig.MonitorIndex;
+        monCfg.AcquireTimeoutMs = 32U;
+        const HRESULT monInitHr = monSource.Initialize(monCfg);
+        if (FAILED(monInitHr))
+        {
+            DestroyWindow(testWnd);
+            std::fprintf(stderr, "[MIRROR-SELFTEST] Monitor Initialize failed (hr=0x%08lX).\n",
+                         static_cast<unsigned long>(monInitHr));
+            return EXIT_FAILURE;
+        }
+
+        uint32_t monAcquired = 0U;
+        uint32_t monW = 0U;
+        uint32_t monH = 0U;
+        for (int iter = 0; iter < 60; ++iter)
+        {
+            pumpMessages();
+            InvalidateRect(testWnd, nullptr, TRUE);
+            UpdateWindow(testWnd);
+            const auto fr = monSource.AcquireNextFrame();
+            if (fr.Status == lumabridge::host::MirrorFrameStatus::Acquired && fr.GpuTexture != nullptr)
+            {
+                ++monAcquired;
+                monW = fr.Width;
+                monH = fr.Height;
+            }
+            if (monAcquired >= 15U && iter >= 20)
+            {
+                break;
+            }
+            Sleep(16);
+        }
+        const auto monMetrics = monSource.GetMirrorMetricsSnapshot();
+        monSource.Shutdown();
+
+        lumabridge::host::WindowsMirrorSource wgcSource;
+        lumabridge::host::MirrorSourceConfig wgcCfg{};
+        wgcCfg.TargetKind = lumabridge::host::MirrorTargetKind::Window;
+        wgcCfg.TargetHwnd = testWnd;
+        wgcCfg.AcquireTimeoutMs = 50U;
+        const HRESULT wgcInitHr = wgcSource.Initialize(wgcCfg);
+        if (FAILED(wgcInitHr))
+        {
+            DestroyWindow(testWnd);
+            std::fprintf(stderr, "[MIRROR-SELFTEST] WGC Window Initialize failed (hr=0x%08lX).\n",
+                         static_cast<unsigned long>(wgcInitHr));
+            return EXIT_FAILURE;
+        }
+
+        uint32_t wgcAcquired = 0U;
+        uint32_t wgcW = 0U;
+        uint32_t wgcH = 0U;
+        for (int iter = 0; iter < 40 && wgcAcquired < 5U; ++iter)
+        {
+            pumpMessages();
+            InvalidateRect(testWnd, nullptr, TRUE);
+            UpdateWindow(testWnd);
+            const auto fr = wgcSource.AcquireNextFrame();
+            if (fr.Status == lumabridge::host::MirrorFrameStatus::Acquired && fr.GpuTexture != nullptr)
+            {
+                ++wgcAcquired;
+                wgcW = fr.Width;
+                wgcH = fr.Height;
+            }
+            Sleep(20);
+        }
+        const auto wgcMetrics = wgcSource.GetMirrorMetricsSnapshot();
+
+        // Destroy window and verify fail-closed ProtectedBlank with null texture.
+        DestroyWindow(testWnd);
+        pumpMessages();
+        const auto closedFrame = wgcSource.AcquireNextFrame();
+        const bool blankOnClose =
+            (closedFrame.Status == lumabridge::host::MirrorFrameStatus::ProtectedBlankRequired) &&
+            (closedFrame.GpuTexture == nullptr);
+        wgcSource.Shutdown();
+        if (wc.hbrBackground != nullptr)
+        {
+            DeleteObject(wc.hbrBackground);
+        }
+        (void)UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+        std::printf(
+            "[MIRROR-SELFTEST] session=%lu winsta=%s monApi=%s monFrames=%u monSize=%ux%u "
+            "wgcApi=%s wgcFrames=%u wgcSize=%ux%u blankOnClose=%u isExtend=%u\n",
+            static_cast<unsigned long>(sessionId),
+            NarrowAsciiFromWide(winstaName).c_str(),
+            monMetrics.CaptureApiName.c_str(),
+            monAcquired,
+            monW,
+            monH,
+            wgcMetrics.CaptureApiName.c_str(),
+            wgcAcquired,
+            wgcW,
+            wgcH,
+            blankOnClose ? 1U : 0U,
+            (monMetrics.IsRealDesktopExtension || wgcMetrics.IsRealDesktopExtension) ? 1U : 0U);
+
+        if (monAcquired < 5U || wgcAcquired < 1U || !blankOnClose ||
+            monMetrics.IsRealDesktopExtension || wgcMetrics.IsRealDesktopExtension ||
+            wgcMetrics.CaptureApiName != "WindowsGraphicsCapture")
+        {
+            return EXIT_FAILURE;
         }
         return EXIT_SUCCESS;
     }

@@ -19,9 +19,18 @@ Milestone M3.2 introduces Windows desktop mirroring (`--source-mode mirror`) wit
 | Consent / Yellow Border | Standard desktop session duplication without per-window yellow border | Forces yellow capture border on older Win10 builds |
 | Window Capture | Requires HWND geometry + `WDA_EXCLUDEFROMCAPTURE` / DWM cloak checks | Native per-HWND capture |
 
-**Selection:** `DxgiDesktopDuplicationBackend` (`IDXGIOutputDuplication`) is implemented as the primary `IMirrorDuplicationBackend` for monitor mirroring, with `IsWindowTargetProtectedOrUnavailable` guarding `HWND` targets against minimized, cloaked, or `WDA_EXCLUDEFROMCAPTURE`-protected windows.
+**Selection & Overlapping-Window Isolation:**
+- **Monitor mirroring (`MirrorTargetKind::Monitor`):** Uses `DxgiDesktopDuplicationBackend` (`IDXGIOutputDuplication`) on the active desktop monitor.
+- **Window mirroring (`MirrorTargetKind::Window`):** Routes to `WgcWindowCaptureBackend` (`IGraphicsCaptureItemInterop::CreateForWindow` + `Direct3D11CaptureFramePool::CreateFreeThreaded`), providing true per-window surface isolation so overlapping windows cannot leak pixels into the captured stream. `DxgiDesktopDuplicationBackend::CreateSession` **fails closed** (`DXGI_ERROR_UNSUPPORTED`) if passed `MirrorTargetKind::Window`, preventing unisolated desktop cropping.
 
 ## 3. Protected Content & Security Boundary Guarantees
 
 - `WindowsMirrorSource` NEVER bypasses `WDA_EXCLUDEFROMCAPTURE`, DRM (`ProtectedContentMaskedOut`), or UAC/Winlogon secure desktop (`E_ACCESSDENIED`).
-- On any protected-content, secure-desktop, or topology-change event, `AcquireNextFrame()` clears `GpuTexture` (preventing stale private pixels from ever being re-encoded) and returns `MirrorFrameStatus::ProtectedBlankRequired` or `ModeOrTopologyChanged`, triggering `SendProtectedBlank` and forcing an IDR on recovery.
+- On any protected-content, secure-desktop, or topology-change event (or window close/minimize), `AcquireNextFrame()` clears `GpuTexture` (preventing stale private pixels from ever being re-encoded) and returns `MirrorFrameStatus::ProtectedBlankRequired` or `ModeOrTopologyChanged`, triggering `SendProtectedBlank` and forcing an IDR on recovery.
+
+## 4. Observed Local Interactive Verification (`WinSta0\Default`)
+
+- `WindowsMirrorSourceTests.exe`: **`11/11` PASS** (including `DxgiBackendRejectsWindowCropAndRoutesWindowToWgc`).
+- `lumabridge-host.exe --mirror-capture-selftest` executed in legitimate interactive desktop `session=1`, `winsta=WinSta0` (non-elevated campaign-scoped Scheduled Task, removed after run):
+  - `monApi=DxgiDesktopDuplication`, `monFrames=21`, `monSize=1920x1080`
+  - `wgcApi=WindowsGraphicsCapture`, `wgcFrames=5`, `blankOnClose=1`, `isExtend=0`

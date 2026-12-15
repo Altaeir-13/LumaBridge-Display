@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "WindowsMirrorSource.h"
 
+#include <roapi.h>
+#include <winstring.h>
+#include <Windows.Graphics.Capture.Interop.h>
+#include <windows.graphics.capture.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <thread>
 
 namespace lumabridge::host {
 
@@ -235,6 +242,12 @@ DxgiDesktopDuplicationBackend::CreateSession(
     outDevice.Reset();
     outContext.Reset();
 
+    if (config.TargetKind == MirrorTargetKind::Window)
+    {
+        // Fail closed: DXGI Desktop Duplication captures the composited monitor desktop, so
+        // cropping by HWND would expose overlapping windows. Isolated window capture must use WGC.
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     std::vector<MirrorMonitorDescriptor> allMonitors;
     HRESULT hr = EnumerateMonitors(allMonitors);
     if (FAILED(hr))
@@ -672,15 +685,540 @@ DxgiDesktopDuplicationBackend::IsWindowTargetProtectedOrUnavailable(
     return false;
 }
 
+struct WgcWindowCaptureBackend::Impl final
+{
+    using FnRoInitialize = HRESULT(WINAPI*)(RO_INIT_TYPE);
+    using FnRoGetActivationFactory = HRESULT(WINAPI*)(HSTRING, REFIID, void**);
+    using FnWindowsCreateStringReference = HRESULT(WINAPI*)(PCWSTR, UINT32, HSTRING_HEADER*, HSTRING*);
+    using FnCreateDirect3D11DeviceFromDXGIDevice = HRESULT(WINAPI*)(IDXGIDevice*, IInspectable**);
+
+    HMODULE CombaseModule{nullptr};
+    HMODULE D3d11Module{nullptr};
+    HMODULE DwmModule{nullptr};
+    HRESULT(WINAPI* PfnDwmGetWindowAttribute)(HWND, DWORD, PVOID, DWORD){nullptr};
+    FnRoInitialize PfnRoInitialize{nullptr};
+    FnRoGetActivationFactory PfnRoGetActivationFactory{nullptr};
+    FnWindowsCreateStringReference PfnWinCreateStrRef{nullptr};
+    FnCreateDirect3D11DeviceFromDXGIDevice PfnCreateD3dDevice{nullptr};
+
+    Microsoft::WRL::ComPtr<ID3D11Device> Device{};
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> Context{};
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice> WinRtDevice{};
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem> CaptureItem{};
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool> FramePool{};
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession> CaptureSession{};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> WorkingCopyRing[2]{};
+    size_t CopyRingCursor{0U};
+    uint32_t Width{0U};
+    uint32_t Height{0U};
+    HWND TargetHwnd{nullptr};
+
+    bool EnsureModulesLoaded() noexcept
+    {
+        if (CombaseModule == nullptr)
+        {
+            CombaseModule = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (CombaseModule != nullptr)
+            {
+                PfnRoInitialize = reinterpret_cast<FnRoInitialize>(GetProcAddress(CombaseModule, "RoInitialize"));
+                PfnRoGetActivationFactory =
+                    reinterpret_cast<FnRoGetActivationFactory>(GetProcAddress(CombaseModule, "RoGetActivationFactory"));
+                PfnWinCreateStrRef = reinterpret_cast<FnWindowsCreateStringReference>(
+                    GetProcAddress(CombaseModule, "WindowsCreateStringReference"));
+            }
+        }
+        if (D3d11Module == nullptr)
+        {
+            D3d11Module = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (D3d11Module != nullptr)
+            {
+                PfnCreateD3dDevice = reinterpret_cast<FnCreateDirect3D11DeviceFromDXGIDevice>(
+                    GetProcAddress(D3d11Module, "CreateDirect3D11DeviceFromDXGIDevice"));
+            }
+        }
+        if (DwmModule == nullptr)
+        {
+            DwmModule = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if (DwmModule != nullptr)
+            {
+                PfnDwmGetWindowAttribute = reinterpret_cast<HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD)>(
+                    GetProcAddress(DwmModule, "DwmGetWindowAttribute"));
+            }
+        }
+        return PfnRoGetActivationFactory != nullptr && PfnWinCreateStrRef != nullptr && PfnCreateD3dDevice != nullptr;
+    }
+
+    HRESULT EnsureCopyTexture(uint32_t w, uint32_t h) noexcept
+    {
+        if (Device == nullptr || w == 0U || h == 0U)
+        {
+            return E_NOT_VALID_STATE;
+        }
+        if (WorkingCopyRing[0] != nullptr && WorkingCopyRing[1] != nullptr && Width == w && Height == h)
+        {
+            return S_OK;
+        }
+        WorkingCopyRing[0].Reset();
+        WorkingCopyRing[1].Reset();
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w;
+        desc.Height = h;
+        desc.MipLevels = 1U;
+        desc.ArraySize = 1U;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1U;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        for (size_t i = 0U; i < 2U; ++i)
+        {
+            const HRESULT hr = Device->CreateTexture2D(&desc, nullptr, &WorkingCopyRing[i]);
+            if (FAILED(hr) || WorkingCopyRing[i] == nullptr)
+            {
+                WorkingCopyRing[0].Reset();
+                WorkingCopyRing[1].Reset();
+                return FAILED(hr) ? hr : E_FAIL;
+            }
+        }
+        Width = w;
+        Height = h;
+        CopyRingCursor = 0U;
+        return S_OK;
+    }
+
+    void Destroy() noexcept
+    {
+        if (CaptureSession != nullptr)
+        {
+            Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IClosable> closable;
+            if (SUCCEEDED(CaptureSession.As(&closable)) && closable != nullptr)
+            {
+                (void)closable->Close();
+            }
+            CaptureSession.Reset();
+        }
+        if (FramePool != nullptr)
+        {
+            Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IClosable> closable;
+            if (SUCCEEDED(FramePool.As(&closable)) && closable != nullptr)
+            {
+                (void)closable->Close();
+            }
+            FramePool.Reset();
+        }
+        CaptureItem.Reset();
+        WinRtDevice.Reset();
+        WorkingCopyRing[0].Reset();
+        WorkingCopyRing[1].Reset();
+        Context.Reset();
+        Device.Reset();
+        Width = 0U;
+        Height = 0U;
+        TargetHwnd = nullptr;
+        CopyRingCursor = 0U;
+    }
+
+    ~Impl() noexcept
+    {
+        Destroy();
+        if (DwmModule != nullptr)
+        {
+            FreeLibrary(DwmModule);
+        }
+        if (D3d11Module != nullptr)
+        {
+            FreeLibrary(D3d11Module);
+        }
+        if (CombaseModule != nullptr)
+        {
+            FreeLibrary(CombaseModule);
+        }
+    }
+};
+
+WgcWindowCaptureBackend::WgcWindowCaptureBackend() noexcept
+    : m_impl(std::make_unique<Impl>())
+{
+}
+
+WgcWindowCaptureBackend::~WgcWindowCaptureBackend() noexcept = default;
+
+HRESULT
+WgcWindowCaptureBackend::EnumerateMonitors(std::vector<MirrorMonitorDescriptor>& outMonitors) noexcept
+{
+    outMonitors.clear();
+    return DXGI_ERROR_NOT_FOUND;
+}
+
+bool
+WgcWindowCaptureBackend::IsWindowTargetProtectedOrUnavailable(
+    HWND hwnd,
+    bool& outProtectedContent) noexcept
+{
+    outProtectedContent = false;
+    if (hwnd == nullptr || IsWindow(hwnd) == FALSE || IsWindowVisible(hwnd) == FALSE || IsIconic(hwnd) != FALSE)
+    {
+        return true;
+    }
+
+    DWORD affinity = WDA_NONE;
+    if (GetWindowDisplayAffinity(hwnd, &affinity) == FALSE)
+    {
+        outProtectedContent = true;
+        return true;
+    }
+    if (affinity != WDA_NONE)
+    {
+        outProtectedContent = true;
+        return true;
+    }
+
+    if (m_impl != nullptr && m_impl->EnsureModulesLoaded() && m_impl->PfnDwmGetWindowAttribute != nullptr)
+    {
+        DWORD cloaked = 0U;
+        constexpr DWORD kDwmwaCloaked = 14U;
+        if (SUCCEEDED(m_impl->PfnDwmGetWindowAttribute(hwnd, kDwmwaCloaked, &cloaked, sizeof(cloaked))) && cloaked != 0U)
+        {
+            return true;
+        }
+    }
+
+    RECT rc{};
+    if (GetWindowRect(hwnd, &rc) == FALSE || (rc.right - rc.left) <= 0 || (rc.bottom - rc.top) <= 0)
+    {
+        return true;
+    }
+    return false;
+}
+
+HRESULT
+WgcWindowCaptureBackend::CreateSession(
+    const MirrorSourceConfig& config,
+    MirrorMonitorDescriptor& outActiveMonitor,
+    Microsoft::WRL::ComPtr<ID3D11Device>& outDevice,
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext>& outContext) noexcept
+{
+    DestroySession();
+    outDevice.Reset();
+    outContext.Reset();
+    outActiveMonitor = MirrorMonitorDescriptor{};
+
+    if (m_impl == nullptr || config.TargetKind != MirrorTargetKind::Window || config.TargetHwnd == nullptr)
+    {
+        return E_INVALIDARG;
+    }
+
+    bool isProtected = false;
+    if (IsWindowTargetProtectedOrUnavailable(config.TargetHwnd, isProtected))
+    {
+        return isProtected ? E_ACCESSDENIED : E_INVALIDARG;
+    }
+
+    if (!m_impl->EnsureModulesLoaded())
+    {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    if (m_impl->PfnRoInitialize != nullptr)
+    {
+        (void)m_impl->PfnRoInitialize(RO_INIT_MULTITHREADED);
+    }
+
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL chosen = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDevice(
+        nullptr,
+        D3D_DRIVER_TYPE_HARDWARE,
+        nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        levels,
+        ARRAYSIZE(levels),
+        D3D11_SDK_VERSION,
+        &m_impl->Device,
+        &chosen,
+        &m_impl->Context);
+    if (FAILED(hr) || m_impl->Device == nullptr || m_impl->Context == nullptr)
+    {
+        DestroySession();
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+    hr = m_impl->Device.As(&dxgiDevice);
+    if (FAILED(hr) || dxgiDevice == nullptr)
+    {
+        DestroySession();
+        return FAILED(hr) ? hr : E_NOINTERFACE;
+    }
+
+    Microsoft::WRL::ComPtr<IInspectable> inspectableDevice;
+    hr = m_impl->PfnCreateD3dDevice(dxgiDevice.Get(), &inspectableDevice);
+    if (FAILED(hr) || inspectableDevice == nullptr)
+    {
+        DestroySession();
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    hr = inspectableDevice.As(&m_impl->WinRtDevice);
+    if (FAILED(hr) || m_impl->WinRtDevice == nullptr)
+    {
+        DestroySession();
+        return FAILED(hr) ? hr : E_NOINTERFACE;
+    }
+
+    auto getFactory = [&](const wchar_t* className, REFIID riid, void** outPtr) -> HRESULT {
+        HSTRING_HEADER hdr{};
+        HSTRING hstr = nullptr;
+        const HRESULT sHr = m_impl->PfnWinCreateStrRef(className, static_cast<UINT32>(std::wcslen(className)), &hdr, &hstr);
+        if (FAILED(sHr))
+        {
+            return sHr;
+        }
+        return m_impl->PfnRoGetActivationFactory(hstr, riid, outPtr);
+    };
+
+    Microsoft::WRL::ComPtr<IGraphicsCaptureItemInterop> itemInterop;
+    hr = getFactory(
+        L"Windows.Graphics.Capture.GraphicsCaptureItem",
+        __uuidof(IGraphicsCaptureItemInterop),
+        reinterpret_cast<void**>(itemInterop.GetAddressOf()));
+    if (FAILED(hr) || itemInterop == nullptr)
+    {
+        DestroySession();
+        return FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
+    }
+
+    hr = itemInterop->CreateForWindow(
+        config.TargetHwnd,
+        __uuidof(ABI::Windows::Graphics::Capture::IGraphicsCaptureItem),
+        reinterpret_cast<void**>(m_impl->CaptureItem.GetAddressOf()));
+    if (FAILED(hr) || m_impl->CaptureItem == nullptr)
+    {
+        DestroySession();
+        return FAILED(hr) ? hr : E_ACCESSDENIED;
+    }
+
+    ABI::Windows::Graphics::SizeInt32 itemSize{0, 0};
+    hr = m_impl->CaptureItem->get_Size(&itemSize);
+    if (FAILED(hr) || itemSize.Width <= 0 || itemSize.Height <= 0)
+    {
+        DestroySession();
+        return FAILED(hr) ? hr : E_INVALIDARG;
+    }
+
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePoolStatics2> poolStatics2;
+    hr = getFactory(
+        L"Windows.Graphics.Capture.Direct3D11CaptureFramePool",
+        __uuidof(ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePoolStatics2),
+        reinterpret_cast<void**>(poolStatics2.GetAddressOf()));
+    if (FAILED(hr) || poolStatics2 == nullptr)
+    {
+        DestroySession();
+        return FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
+    }
+
+    hr = poolStatics2->CreateFreeThreaded(
+        m_impl->WinRtDevice.Get(),
+        ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+        2,
+        itemSize,
+        &m_impl->FramePool);
+    if (FAILED(hr) || m_impl->FramePool == nullptr)
+    {
+        DestroySession();
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    hr = m_impl->FramePool->CreateCaptureSession(m_impl->CaptureItem.Get(), &m_impl->CaptureSession);
+    if (FAILED(hr) || m_impl->CaptureSession == nullptr)
+    {
+        DestroySession();
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession2> session2;
+    if (SUCCEEDED(m_impl->CaptureSession.As(&session2)) && session2 != nullptr)
+    {
+        (void)session2->put_IsCursorCaptureEnabled(config.IncludeCursor ? TRUE : FALSE);
+    }
+
+    hr = m_impl->CaptureSession->StartCapture();
+    if (FAILED(hr))
+    {
+        DestroySession();
+        return hr;
+    }
+
+    m_impl->TargetHwnd = config.TargetHwnd;
+    m_impl->Width = static_cast<uint32_t>(itemSize.Width);
+    m_impl->Height = static_cast<uint32_t>(itemSize.Height);
+
+    Microsoft::WRL::ComPtr<IDXGIAdapter> dxgiAdapter;
+    if (SUCCEEDED(dxgiDevice->GetAdapter(&dxgiAdapter)) && dxgiAdapter != nullptr)
+    {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter1;
+        if (SUCCEEDED(dxgiAdapter.As(&adapter1)) && adapter1 != nullptr)
+        {
+            DXGI_ADAPTER_DESC1 desc1{};
+            if (SUCCEEDED(adapter1->GetDesc1(&desc1)))
+            {
+                outActiveMonitor.AdapterLuid = desc1.AdapterLuid;
+                outActiveMonitor.VendorId = desc1.VendorId;
+                outActiveMonitor.AdapterDescription = NarrowAsciiLimited(desc1.Description);
+            }
+        }
+    }
+    outActiveMonitor.DeviceName = L"WGC:Window";
+    outActiveMonitor.Width = m_impl->Width;
+    outActiveMonitor.Height = m_impl->Height;
+    outDevice = m_impl->Device;
+    outContext = m_impl->Context;
+    return S_OK;
+}
+
+HRESULT
+WgcWindowCaptureBackend::AcquireNextFrame(
+    uint32_t timeoutMs,
+    bool includeCursor,
+    MirrorBackendFrame& outFrame) noexcept
+{
+    (void)includeCursor;
+    outFrame = MirrorBackendFrame{};
+    if (m_impl == nullptr || m_impl->FramePool == nullptr || m_impl->Device == nullptr || m_impl->Context == nullptr)
+    {
+        outFrame.Status = MirrorFrameStatus::FatalError;
+        outFrame.RawHResult = E_NOT_VALID_STATE;
+        return E_NOT_VALID_STATE;
+    }
+
+    bool isProtected = false;
+    if (IsWindowTargetProtectedOrUnavailable(m_impl->TargetHwnd, isProtected))
+    {
+        outFrame.Status = MirrorFrameStatus::ProtectedBlankRequired;
+        outFrame.ProtectedContentDetected = isProtected;
+        return S_OK;
+    }
+
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFrame> frame;
+    const uint32_t maxWaitMs = (std::min)(timeoutMs, 100U);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMs);
+    while (true)
+    {
+        const HRESULT tryHr = m_impl->FramePool->TryGetNextFrame(&frame);
+        if (FAILED(tryHr))
+        {
+            outFrame.Status = IsDeviceRemovedHr(tryHr) ? MirrorFrameStatus::DeviceLost : MirrorFrameStatus::FatalError;
+            outFrame.RawHResult = tryHr;
+            return tryHr;
+        }
+        if (frame != nullptr)
+        {
+            break;
+        }
+        if (maxWaitMs == 0U || std::chrono::steady_clock::now() >= deadline)
+        {
+            outFrame.Status = MirrorFrameStatus::TimeoutNoNewFrame;
+            return S_OK;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    ABI::Windows::Graphics::SizeInt32 contentSize{0, 0};
+    if (SUCCEEDED(frame->get_ContentSize(&contentSize)) && contentSize.Width > 0 && contentSize.Height > 0)
+    {
+        const uint32_t nextW = static_cast<uint32_t>(contentSize.Width) & ~1U;
+        const uint32_t nextH = static_cast<uint32_t>(contentSize.Height) & ~1U;
+        if (nextW >= 2U && nextH >= 2U && (nextW != m_impl->Width || nextH != m_impl->Height))
+        {
+            (void)m_impl->FramePool->Recreate(
+                m_impl->WinRtDevice.Get(),
+                ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+                2,
+                contentSize);
+            m_impl->Width = nextW;
+            m_impl->Height = nextH;
+        }
+    }
+
+    Microsoft::WRL::ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface> surface;
+    HRESULT hr = frame->get_Surface(&surface);
+    if (FAILED(hr) || surface == nullptr)
+    {
+        outFrame.Status = MirrorFrameStatus::FatalError;
+        outFrame.RawHResult = FAILED(hr) ? hr : E_FAIL;
+        return outFrame.RawHResult;
+    }
+
+    Microsoft::WRL::ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> dxgiAccess;
+    hr = surface.As(&dxgiAccess);
+    if (FAILED(hr) || dxgiAccess == nullptr)
+    {
+        outFrame.Status = MirrorFrameStatus::FatalError;
+        outFrame.RawHResult = FAILED(hr) ? hr : E_NOINTERFACE;
+        return outFrame.RawHResult;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> wgcTex;
+    hr = dxgiAccess->GetInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(wgcTex.GetAddressOf()));
+    if (FAILED(hr) || wgcTex == nullptr)
+    {
+        outFrame.Status = MirrorFrameStatus::FatalError;
+        outFrame.RawHResult = FAILED(hr) ? hr : E_FAIL;
+        return outFrame.RawHResult;
+    }
+
+    D3D11_TEXTURE2D_DESC texDesc{};
+    wgcTex->GetDesc(&texDesc);
+    const uint32_t copyW = (std::min)(texDesc.Width, (m_impl->Width > 0U) ? m_impl->Width : texDesc.Width) & ~1U;
+    const uint32_t copyH = (std::min)(texDesc.Height, (m_impl->Height > 0U) ? m_impl->Height : texDesc.Height) & ~1U;
+    if (copyW < 2U || copyH < 2U)
+    {
+        outFrame.Status = MirrorFrameStatus::ProtectedBlankRequired;
+        return S_OK;
+    }
+
+    hr = m_impl->EnsureCopyTexture(copyW, copyH);
+    if (FAILED(hr))
+    {
+        outFrame.Status = IsDeviceRemovedHr(hr) ? MirrorFrameStatus::DeviceLost : MirrorFrameStatus::FatalError;
+        outFrame.RawHResult = hr;
+        return hr;
+    }
+
+    const size_t slotIdx = m_impl->CopyRingCursor % 2U;
+    m_impl->CopyRingCursor = (m_impl->CopyRingCursor + 1U) % 2U;
+    ID3D11Texture2D* dstTex = m_impl->WorkingCopyRing[slotIdx].Get();
+    D3D11_BOX box{0U, 0U, 0U, copyW, copyH, 1U};
+    m_impl->Context->CopySubresourceRegion(dstTex, 0U, 0U, 0U, 0U, wgcTex.Get(), 0U, &box);
+
+    outFrame.Status = MirrorFrameStatus::Acquired;
+    outFrame.Width = copyW;
+    outFrame.Height = copyH;
+    outFrame.RotationDeg = 0U;
+    outFrame.PointerVisible = false;
+    outFrame.ProtectedContentDetected = false;
+    outFrame.GpuTexture = m_impl->WorkingCopyRing[slotIdx];
+    return S_OK;
+}
+
+void
+WgcWindowCaptureBackend::DestroySession() noexcept
+{
+    if (m_impl != nullptr)
+    {
+        m_impl->Destroy();
+    }
+}
+
 WindowsMirrorSource::WindowsMirrorSource() noexcept
-    : m_backend(std::make_unique<DxgiDesktopDuplicationBackend>())
+    : m_backend(std::make_unique<DxgiDesktopDuplicationBackend>()),
+      m_windowBackend(std::make_unique<WgcWindowCaptureBackend>()),
+      m_useCustomBackend(false)
 {
     m_metrics.SourceMode = CaptureSourceMode::Mirror;
     m_metrics.IsRealDesktopExtension = false;
 }
 
 WindowsMirrorSource::WindowsMirrorSource(std::unique_ptr<IMirrorDuplicationBackend> backend) noexcept
-    : m_backend(std::move(backend))
+    : m_backend(std::move(backend)),
+      m_useCustomBackend(true)
 {
     m_metrics.SourceMode = CaptureSourceMode::Mirror;
     m_metrics.IsRealDesktopExtension = false;
@@ -724,12 +1262,23 @@ HRESULT
 WindowsMirrorSource::Initialize(const MirrorSourceConfig& config) noexcept
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_backend == nullptr)
+    IMirrorDuplicationBackend* activeBackend =
+        (!m_useCustomBackend && config.TargetKind == MirrorTargetKind::Window)
+            ? m_windowBackend.get()
+            : m_backend.get();
+    if (activeBackend == nullptr)
     {
         return E_POINTER;
     }
 
-    m_backend->DestroySession();
+    if (m_backend != nullptr)
+    {
+        m_backend->DestroySession();
+    }
+    if (m_windowBackend != nullptr)
+    {
+        m_windowBackend->DestroySession();
+    }
     m_device.Reset();
     m_context.Reset();
     m_initialized = false;
@@ -740,12 +1289,15 @@ WindowsMirrorSource::Initialize(const MirrorSourceConfig& config) noexcept
     m_metrics = MirrorSourceMetricsSnapshot{};
     m_metrics.SourceMode = CaptureSourceMode::Mirror;
     m_metrics.IsRealDesktopExtension = false;
-    m_metrics.CaptureApiName = "DxgiDesktopDuplication";
+    m_metrics.CaptureApiName =
+        (!m_useCustomBackend && config.TargetKind == MirrorTargetKind::Window)
+            ? "WindowsGraphicsCapture"
+            : "DxgiDesktopDuplication";
 
     if (config.TargetKind == MirrorTargetKind::Window)
     {
         bool isProtected = false;
-        if (m_backend->IsWindowTargetProtectedOrUnavailable(config.TargetHwnd, isProtected))
+        if (activeBackend->IsWindowTargetProtectedOrUnavailable(config.TargetHwnd, isProtected))
         {
             m_metrics.LastHResult = isProtected ? E_ACCESSDENIED : E_INVALIDARG;
             return m_metrics.LastHResult;
@@ -753,7 +1305,7 @@ WindowsMirrorSource::Initialize(const MirrorSourceConfig& config) noexcept
     }
 
     MirrorMonitorDescriptor activeMon{};
-    const HRESULT hr = m_backend->CreateSession(config, activeMon, m_device, m_context);
+    const HRESULT hr = activeBackend->CreateSession(config, activeMon, m_device, m_context);
     m_metrics.LastHResult = hr;
     if (FAILED(hr))
     {
@@ -775,7 +1327,11 @@ HRESULT
 WindowsMirrorSource::RecreateSession() noexcept
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_backend == nullptr)
+    IMirrorDuplicationBackend* activeBackend =
+        (!m_useCustomBackend && m_config.TargetKind == MirrorTargetKind::Window)
+            ? m_windowBackend.get()
+            : m_backend.get();
+    if (activeBackend == nullptr)
     {
         return E_POINTER;
     }
@@ -784,14 +1340,14 @@ WindowsMirrorSource::RecreateSession() noexcept
     const uint32_t prevHeight = m_metrics.Height;
     const uint32_t prevRot = m_metrics.RotationDeg;
 
-    m_backend->DestroySession();
+    activeBackend->DestroySession();
     m_device.Reset();
     m_context.Reset();
     m_initialized = false;
     m_metrics.Initialized = false;
 
     MirrorMonitorDescriptor activeMon{};
-    const HRESULT hr = m_backend->CreateSession(m_config, activeMon, m_device, m_context);
+    const HRESULT hr = activeBackend->CreateSession(m_config, activeMon, m_device, m_context);
     m_metrics.LastHResult = hr;
     ++m_metrics.SessionRecreations;
     if (FAILED(hr))
@@ -825,7 +1381,11 @@ WindowsMirrorSource::AcquireNextFrame() noexcept
 
     std::lock_guard<std::mutex> lock(m_mutex);
     res.QpcFrequency = m_qpcFrequency;
-    if (!m_initialized || m_backend == nullptr)
+    IMirrorDuplicationBackend* activeBackend =
+        (!m_useCustomBackend && m_config.TargetKind == MirrorTargetKind::Window)
+            ? m_windowBackend.get()
+            : m_backend.get();
+    if (!m_initialized || activeBackend == nullptr)
     {
         res.Status = MirrorFrameStatus::FatalError;
         return res;
@@ -834,7 +1394,7 @@ WindowsMirrorSource::AcquireNextFrame() noexcept
     if (m_config.TargetKind == MirrorTargetKind::Window)
     {
         bool isProtected = false;
-        if (m_backend->IsWindowTargetProtectedOrUnavailable(m_config.TargetHwnd, isProtected))
+        if (activeBackend->IsWindowTargetProtectedOrUnavailable(m_config.TargetHwnd, isProtected))
         {
             res.Status = MirrorFrameStatus::ProtectedBlankRequired;
             res.ProtectedContentDetected = isProtected;
@@ -846,7 +1406,7 @@ WindowsMirrorSource::AcquireNextFrame() noexcept
     }
 
     MirrorBackendFrame raw{};
-    const HRESULT hr = m_backend->AcquireNextFrame(m_config.AcquireTimeoutMs, m_config.IncludeCursor, raw);
+    const HRESULT hr = activeBackend->AcquireNextFrame(m_config.AcquireTimeoutMs, m_config.IncludeCursor, raw);
     m_metrics.LastHResult = raw.RawHResult;
 
     res.Status = raw.Status;
@@ -909,6 +1469,10 @@ WindowsMirrorSource::Shutdown() noexcept
     if (m_backend != nullptr)
     {
         m_backend->DestroySession();
+    }
+    if (m_windowBackend != nullptr)
+    {
+        m_windowBackend->DestroySession();
     }
     m_context.Reset();
     m_device.Reset();

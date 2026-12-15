@@ -402,6 +402,28 @@ TestIdempotentShutdownAndPostShutdownAcquireRejected()
     return true;
 }
 
+bool
+TestDxgiBackendRejectsWindowCropAndRoutesWindowToWgc()
+{
+    static constexpr const char* kTestName = "DxgiBackendRejectsWindowCropAndRoutesWindowToWgc";
+    DxgiDesktopDuplicationBackend dxgi;
+    MirrorSourceConfig winCfg{};
+    winCfg.TargetKind = MirrorTargetKind::Window;
+    winCfg.TargetHwnd = GetDesktopWindow();
+    MirrorMonitorDescriptor mon{};
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+    ASSERT_TRUE(dxgi.CreateSession(winCfg, mon, dev, ctx) == DXGI_ERROR_UNSUPPORTED);
+
+    // Default WindowsMirrorSource routes MirrorTargetKind::Window to WgcWindowCaptureBackend
+    // and fails closed with E_INVALIDARG/E_ACCESSDENIED for null/invalid HWND.
+    WindowsMirrorSource source;
+    winCfg.TargetHwnd = nullptr;
+    ASSERT_TRUE(source.Initialize(winCfg) == E_INVALIDARG);
+    ASSERT_TRUE(source.GetMirrorMetricsSnapshot().CaptureApiName == "WindowsGraphicsCapture");
+    return true;
+}
+
 } // namespace
 
 int
@@ -424,6 +446,7 @@ main()
         {"DeviceRemovedMarksDeviceLostAndCleansUpDeterministically", &TestDeviceRemovedMarksDeviceLostAndCleansUpDeterministically},
         {"WindowTargetRespectsInvalidOrProtectedWindowWithProtectedBlank", &TestWindowTargetRespectsInvalidOrProtectedWindowWithProtectedBlank},
         {"IdempotentShutdownAndPostShutdownAcquireRejected", &TestIdempotentShutdownAndPostShutdownAcquireRejected},
+        {"DxgiBackendRejectsWindowCropAndRoutesWindowToWgc", &TestDxgiBackendRejectsWindowCropAndRoutesWindowToWgc},
     };
 
     int passed = 0;
