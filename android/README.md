@@ -35,4 +35,5 @@ Pop-Location
 
 - **Rust + UniFFI (`AndroidReceiverSession`) unit & integration tests:** Verified on host.
 - **Android ARM64 `.so` cross-compile (`cargo ndk`) & Kotlin binding generation (`uniffi-bindgen`):** Verified.
-- **Physical Android device / emulator MediaCodec & UI runtime qualification:** `PENDING_PHYSICAL_VALIDATION` (no physical Android device connected in this environment).
+- **Full Gradle 8.13 Kotlin/Compose compilation, `:app:testDebugUnitTest`, and `app-debug.apk` packaging (`liblumabridge_ffi.so` + `libjnidispatch.so`):** Verified (`KOTLIN_BINDINGS_FULL_COMPILATION_VERIFIED = True`, CI gate active in `.github/workflows/ci-ffi-poc.yml`).
+- **Physical Android device `MediaCodec` & UI runtime qualification:** `PENDING_PHYSICAL_VALIDATION` (`ANDROID_DEVICE_RUNTIME_TESTED = False`, tracked in Issue #59).

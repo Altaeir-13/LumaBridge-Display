@@ -27,6 +27,9 @@ The `uniffi` feature of `lumabridge-ffi` exposes:
 
 ## Honest Qualification Status
 
-- **Verified:** Rust workspace tests (`--features uniffi`, including `android_receiver_session_start_endpoints_and_stop`), Android `arm64-v8a` (`API 29`) `.so` cross-compilation via `cargo ndk`, ELF inspection via `llvm-readelf`, and `uniffi-bindgen` Kotlin binding generation.
-- **Not verified in offline environment (`KOTLIN_BINDINGS_FULL_COMPILATION_VERIFIED = False`):** Local Gradle `:app:testDebugUnitTest --offline` could not resolve `org.jetbrains.kotlin.android:2.1.20` from the offline cache. Full Gradle APK compilation and JVM unit test execution require online/cached Android Gradle Plugin & Jetpack Compose dependencies.
-- **Pending physical validation (`ANDROID_DEVICE_RUNTIME_TESTED = False`):** Physical Android device `MediaCodec` H.264/HEVC execution, Wi-Fi / LAN / USB tethering end-to-end streaming, rotation/backgrounding on device hardware.
+- **Verified (`KOTLIN_BINDINGS_GENERATED = True`, `KOTLIN_BINDINGS_FULL_COMPILATION_VERIFIED = True`):**
+  - Rust workspace tests (`--features uniffi`, including `android_receiver_session_start_endpoints_and_stop`), Android `arm64-v8a` (`API 29`) `.so` cross-compilation via `cargo ndk`, ELF inspection via `llvm-readelf`, and `uniffi-bindgen` Kotlin binding generation.
+  - Full online Gradle 8.13 build via zero-binary reproducible wrapper (`./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon`): Kotlin/Compose compilation, JVM unit tests (`ReceiverUnitTests`), and `app-debug.apk` packaging (`lib/arm64-v8a/liblumabridge_ffi.so` + `libjnidispatch.so`) all passed (`BUILD SUCCESSFUL`).
+  - CI coverage: `.github/workflows/ci-ffi-poc.yml` (`linux-rust-and-android-poc`) runs `./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon` and verifies `liblumabridge_ffi.so` and `libjnidispatch.so` inside `app-debug.apk`.
+- **Synthetic Emulator Note:** Local AVD `Medium_Phone` (`android-34/default/x86_64`) booted cleanly (`45.1s`) but rejected `arm64-v8a`-only `app-debug.apk` (`INSTALL_FAILED_NO_MATCHING_ABIS`); emulator testing is diagnostic/synthetic only and does not replace physical ARM64 device qualification.
+- **Pending physical validation (`ANDROID_DEVICE_RUNTIME_TESTED = False`):** Physical Android ARM64 device `MediaCodec` H.264/HEVC execution, Wi-Fi / LAN / USB tethering end-to-end streaming, rotation/backgrounding on device hardware.

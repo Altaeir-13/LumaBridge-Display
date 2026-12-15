@@ -8,7 +8,7 @@ Este diretório documenta a qualificação de compilação cruzada Android ARM64
 ## Estados de Qualificação Android
 
 - `KOTLIN_BINDINGS_GENERATED = True`
-- `KOTLIN_BINDINGS_FULL_COMPILATION_VERIFIED = False`
+- `KOTLIN_BINDINGS_FULL_COMPILATION_VERIFIED = True`
 - `ANDROID_DEVICE_RUNTIME_TESTED = False`
 
 ## Toolchain e Versões Utilizadas na Validação
