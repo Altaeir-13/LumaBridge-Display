@@ -2,9 +2,14 @@
 package dev.lumabridge.receiver
 
 import android.app.Application
+import android.os.SystemClock
+import android.util.Log
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import java.io.File
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,7 +38,9 @@ enum class SessionUiState {
     PAIRING_PROMPT,
     STREAMING,
     PROTECTED_BLANK,
+    RECOVERING_IDR,
     RECONNECTING,
+    DISCONNECTED,
     ERROR,
 }
 
@@ -55,16 +62,27 @@ data class ReceiverUiState(
         configuredWidth = 0,
         configuredHeight = 0,
         framesSubmitted = 0L,
+        inputBufferUnavailable = 0L,
+        framesDecoded = 0L,
+        framesReleasedToSurface = 0L,
+        framesConfirmedRendered = 0L,
+        confirmedRenderSupported = true,
+        cumulativeFramesReleased = 0L,
+        cumulativeFramesConfirmedRendered = 0L,
         framesRendered = 0L,
         decodeErrors = 0L,
         reconfigurations = 0L,
         surfaceSwaps = 0L,
+        framesPendingInDecoder = 0,
+        surfaceAttached = false,
     ),
     val blankState: ProtectedBlankState = ProtectedBlankState.NORMAL,
     val videoWidth: Int = 1920,
     val videoHeight: Int = 1080,
     val lastError: String? = null,
     val telemetryJson: String? = null,
+    val lastReportPath: String? = null,
+    val sessionSeq: Long = 0L,
 )
 
 class ReceiverViewModel(application: Application) : AndroidViewModel(application) {
@@ -80,13 +98,20 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
 
     @Volatile
     private var currentSurface: Surface? = null
-    @Volatile
-    private var activeSession: AndroidReceiverSession? = null
+    private val activeSession = AtomicReference<AndroidReceiverSession?>(null)
     @Volatile
     private var userStopped: Boolean = false
     @Volatile
     private var pendingDecisionDeferred: CompletableDeferred<AndroidPairingDecision>? = null
     private var workerJob: Job? = null
+
+    private val sessionSeqCounter = AtomicLong(0L)
+    private var reconnectionCounter: Long = 0L
+    @Volatile
+    private var lastUiStatsPushMs: Long = 0L
+    private val reportsDir: File by lazy {
+        application.getExternalFilesDir("reports") ?: File(application.filesDir, "reports")
+    }
 
     init {
         networkMonitor.start()
@@ -132,14 +157,21 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         userStopped = true
         pendingDecisionDeferred?.cancel()
         pendingDecisionDeferred = null
+        val hadActiveWorker = workerJob?.isActive == true
         workerJob?.cancel()
         workerJob = null
         teardownSessionOnly()
+        if (!hadActiveWorker) {
+            decoder.onSessionClosed()
+            blankRecovery.resetForNewSession()
+        }
         _uiState.update {
             it.copy(
                 sessionState = SessionUiState.IDLE,
                 endpoints = null,
                 pendingPairing = null,
+                blankState = ProtectedBlankState.NORMAL,
+                decoderStats = decoder.snapshot(),
             )
         }
     }
@@ -172,6 +204,22 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
     private suspend fun runSessionLoop() {
         while (viewModelScope.isActive && !userStopped) {
             val snapshot = _uiState.value
+            val currentSessionSeq = sessionSeqCounter.incrementAndGet()
+            decoder.resetSessionStats()
+            blankRecovery.resetForNewSession()
+            val tracker = SessionMetricsTracker(
+                sessionSeq = currentSessionSeq,
+                attemptId = "android-session-$currentSessionSeq",
+                transport = snapshot.transport.name,
+                width = snapshot.videoWidth,
+                height = snapshot.videoHeight,
+                reconnections = reconnectionCounter,
+            )
+            decoder.setConfirmedRenderCallback { confirmedLatencyUs ->
+                tracker.confirmedRenderHist.record(confirmedLatencyUs)
+            }
+            var endReason = "unknown"
+
             val config = AndroidReceiverConfig(
                 friendlyName = snapshot.friendlyName.ifBlank { "LumaBridge Android" },
                 transport = snapshot.transport,
@@ -211,18 +259,22 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
 
             try {
                 val session = AndroidReceiverSession(config, approvalHandler)
-                activeSession = session
+                activeSession.set(session)
                 val endpoints = session.endpoints()
                 _uiState.update {
                     it.copy(
                         sessionState = SessionUiState.LISTENING,
                         endpoints = endpoints,
                         lastError = null,
+                        blankState = ProtectedBlankState.NORMAL,
+                        decoderStats = decoder.snapshot(),
+                        sessionSeq = currentSessionSeq,
                     )
                 }
 
-                pollSessionEvents(session)
+                endReason = pollSessionEvents(session, tracker)
             } catch (t: Throwable) {
+                endReason = "error:${t::class.java.simpleName}"
                 _uiState.update {
                     it.copy(
                         sessionState = SessionUiState.ERROR,
@@ -230,25 +282,63 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             } finally {
+                val coreJson = activeSession.get()?.let { runCatching { it.exportTelemetryJson() }.getOrNull() }
                 teardownSessionOnly()
+                decoder.setConfirmedRenderCallback(null)
+                val endDecoderStats = decoder.snapshot()
+                val endBlankStats = blankRecovery.snapshot()
+                decoder.onSessionClosed()
+                blankRecovery.resetForNewSession()
+
+                val report = tracker.buildReport(
+                    endedMonotonicMs = SystemClock.elapsedRealtime(),
+                    endReason = endReason,
+                    networkMediums = _uiState.value.networkCandidates.map { "${it.medium.name}:${it.ipv4Address}" },
+                    decoderStats = endDecoderStats,
+                    blankSnapshot = endBlankStats,
+                    coreTelemetryJson = coreJson,
+                )
+                val reportFile = runCatching { RxReportExporter.writeAtomic(reportsDir, report) }.getOrNull()
+                Log.i(
+                    "LumaBridgeRxReport",
+                    "seq=${report.sessionSeq} transport=${report.transport} durMs=${report.durationMs} " +
+                        "ffiRx=${report.ffiVideoFramesReceived} sub=${report.framesSubmittedToCodec} " +
+                        "rel=${report.framesReleasedToSurface} conf=${report.framesConfirmedRendered} " +
+                        "unavail=${report.inputBufferUnavailableCount} err=${report.decodeErrors} " +
+                        "relFps=${"%.2f".format(report.effectiveReleasedFps)} end=${report.endReason}",
+                )
+                _uiState.update {
+                    it.copy(
+                        telemetryJson = coreJson,
+                        blankState = ProtectedBlankState.NORMAL,
+                        decoderStats = decoder.snapshot(),
+                        lastReportPath = reportFile?.absolutePath ?: it.lastReportPath,
+                    )
+                }
             }
 
             if (userStopped || !_uiState.value.autoReconnect) {
+                if (!userStopped && _uiState.value.sessionState != SessionUiState.ERROR) {
+                    _uiState.update { it.copy(sessionState = SessionUiState.DISCONNECTED, endpoints = null) }
+                }
                 break
             }
+            reconnectionCounter++
             _uiState.update { it.copy(sessionState = SessionUiState.RECONNECTING, endpoints = null) }
             delay(_uiState.value.reconnectDelayMs)
         }
     }
 
-    private fun pollSessionEvents(session: AndroidReceiverSession) {
+    private fun pollSessionEvents(session: AndroidReceiverSession, tracker: SessionMetricsTracker): String {
         var telemetryTick = 0
         while (viewModelScope.isActive && !userStopped) {
+            val pollStartNs = System.nanoTime()
             val event = session.pollEvent(25u)
             when (event.kind) {
                 AndroidMediaEventKind.NONE -> {
+                    tracker.ffiPollEmptyCount++
                     telemetryTick++
-                    if (telemetryTick % 40 == 0) {
+                    if (telemetryTick % 20 == 0) {
                         val json = runCatching { session.exportTelemetryJson() }.getOrNull()
                         _uiState.update {
                             it.copy(
@@ -260,30 +350,37 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 AndroidMediaEventKind.PROTECTED_BLANK -> {
+                    tracker.ffiProtectedBlanksReceived++
                     blankRecovery.onProtectedBlank()
                     decoder.flush()
+                    tracker.decoderFlushes++
                     _uiState.update {
                         it.copy(
                             sessionState = SessionUiState.PROTECTED_BLANK,
                             blankState = blankRecovery.state,
+                            decoderStats = decoder.snapshot(),
                         )
                     }
                 }
                 AndroidMediaEventKind.VIDEO_FRAME -> {
-                    handleVideoFrame(session, event)
+                    tracker.ffiVideoFramesReceived++
+                    handleVideoFrame(session, event, tracker)
+                    val consumeUs = ((System.nanoTime() - pollStartNs) / 1_000L).coerceAtLeast(0L)
+                    tracker.pollConsumeHist.record(consumeUs)
                 }
                 AndroidMediaEventKind.SESSION_CLOSED -> {
-                    val json = runCatching { session.exportTelemetryJson() }.getOrNull()
-                    _uiState.update { it.copy(telemetryJson = json) }
-                    return
+                    tracker.ffiSessionClosedReceived++
+                    return "session_closed"
                 }
             }
         }
+        return if (userStopped) "user_stopped" else "cancelled"
     }
 
     private fun handleVideoFrame(
         session: AndroidReceiverSession,
         event: uniffi.lumabridge_ffi.AndroidMediaEvent,
+        tracker: SessionMetricsTracker,
     ) {
         val action = blankRecovery.evaluateIncomingPacket(
             isKeyframe = event.isKeyframe,
@@ -293,10 +390,12 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
             PacketGateAction.DROP_POST_BLANK_NON_IDR -> return
             PacketGateAction.FLUSH_AND_DROP_GOP_MISMATCH -> {
                 decoder.flush()
+                tracker.decoderFlushes++
                 return
             }
             PacketGateAction.FLUSH_AND_SUBMIT_KEYFRAME -> {
                 decoder.flush()
+                tracker.decoderFlushes++
             }
             PacketGateAction.SUBMIT_TO_DECODER -> Unit
         }
@@ -315,22 +414,29 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                 surface = currentSurface,
             )
             if (!ready) {
+                tracker.droppedSurfaceNotReady++
                 return
             }
             var framesProduced = 0
-            val submitted = decoder.submitAccessUnit(
+            val submitResult = decoder.submitAccessUnit(
                 payload = event.payload,
                 presentationTimeUs = event.captureTsUs.toLong(),
                 isKeyframe = event.isKeyframe,
             ) { decodeUs, presentUs, presentMeasured ->
+                tracker.decodeHist.record(decodeUs)
                 if (presentMeasured) {
                     framesProduced++
+                    tracker.surfaceReleaseHist.record(presentUs)
                 }
                 session.recordFrameTiming(
                     decodeUs = decodeUs.toULong(),
                     presentUs = presentUs.toULong(),
                     presentMeasured = presentMeasured,
                 )
+            }
+            val submitted = submitResult.outcome == SubmitOutcome.SUBMITTED
+            if (!submitted) {
+                tracker.submitReturnedFalseCount++
             }
             if (blankRecovery.onPacketDecoded(
                     isKeyframe = event.isKeyframe,
@@ -340,13 +446,17 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                 )
             ) {
                 decoder.flush()
+                tracker.decoderFlushes++
             }
-            if (submitted) {
-                val nextUiState = if (blankRecovery.state == ProtectedBlankState.NORMAL) {
-                    SessionUiState.STREAMING
-                } else {
-                    SessionUiState.PROTECTED_BLANK
-                }
+            val nextUiState = when (blankRecovery.state) {
+                ProtectedBlankState.NORMAL -> SessionUiState.STREAMING
+                ProtectedBlankState.BLANK_AWAITING_KEYFRAME -> SessionUiState.PROTECTED_BLANK
+                ProtectedBlankState.BLANK_KEYFRAME_ACCEPTED_AWAITING_IMAGE -> SessionUiState.RECOVERING_IDR
+            }
+            val nowMs = SystemClock.elapsedRealtime()
+            val stateChanged = state.sessionState != nextUiState || state.blankState != blankRecovery.state
+            if (stateChanged || (nowMs - lastUiStatsPushMs) >= 250L) {
+                lastUiStatsPushMs = nowMs
                 _uiState.update {
                     it.copy(
                         sessionState = nextUiState,
@@ -367,8 +477,7 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun teardownSessionOnly() {
-        val existing = activeSession
-        activeSession = null
+        val existing = activeSession.getAndSet(null)
         if (existing != null) {
             runCatching { existing.stop() }
             runCatching { existing.close() }

@@ -25,6 +25,23 @@ use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 const MAX_INBOUND_UNI_STREAMS: usize = 8;
+const UDP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+/// Bind a non-blocking UDP socket with best-effort 2 MiB OS send/receive buffers
+/// so high-bitrate QUIC datagram bursts do not silently overflow default OS socket buffers.
+pub(crate) fn bind_tuned_udp_socket(
+    bind_addr: SocketAddr,
+) -> Result<std::net::UdpSocket, TransportError> {
+    let domain = socket2::Domain::for_address(bind_addr);
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .map_err(|e| map_io_error(&e))?;
+    // Best-effort buffer sizing: OS may cap to net.core.rmem_max / wmem_max without root.
+    let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    let _ = sock.set_send_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    sock.bind(&bind_addr.into()).map_err(|e| map_io_error(&e))?;
+    sock.set_nonblocking(true).map_err(|e| map_io_error(&e))?;
+    Ok(sock.into())
+}
 
 fn map_quic_handshake_error(err: &quinn::ConnectionError, server: bool) -> TransportError {
     match err {
@@ -101,7 +118,17 @@ impl QuicTransportEndpoint {
             .map_err(|_| TransportError::HandshakeFailed("invalid QUIC server TLS config"))?;
         let mut srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_srv));
         srv_cfg.transport_config(build_quinn_transport_config(&config));
-        let endpoint = quinn::Endpoint::server(srv_cfg, bind_addr).map_err(|e| map_io_error(&e))?;
+        let std_udp = bind_tuned_udp_socket(bind_addr)?;
+        let runtime = quinn::default_runtime().ok_or(TransportError::HandshakeFailed(
+            "no async runtime available for QUIC server endpoint",
+        ))?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(srv_cfg),
+            std_udp,
+            runtime,
+        )
+        .map_err(|e| map_io_error(&e))?;
         Ok(Self { endpoint, config })
     }
 
@@ -118,7 +145,13 @@ impl QuicTransportEndpoint {
             .map_err(|_| TransportError::HandshakeFailed("invalid QUIC client TLS config"))?;
         let mut cli_cfg = quinn::ClientConfig::new(Arc::new(quic_cli));
         cli_cfg.transport_config(build_quinn_transport_config(&config));
-        let mut endpoint = quinn::Endpoint::client(bind_addr).map_err(|e| map_io_error(&e))?;
+        let std_udp = bind_tuned_udp_socket(bind_addr)?;
+        let runtime = quinn::default_runtime().ok_or(TransportError::HandshakeFailed(
+            "no async runtime available for QUIC client endpoint",
+        ))?;
+        let mut endpoint =
+            quinn::Endpoint::new(quinn::EndpointConfig::default(), None, std_udp, runtime)
+                .map_err(|e| map_io_error(&e))?;
         endpoint.set_default_client_config(cli_cfg);
         Ok(Self { endpoint, config })
     }

@@ -6,8 +6,12 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.view.Surface
 import java.nio.ByteBuffer
+import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicLong
 
 enum class VideoCodecKind(val mimeType: String, val label: String) {
     H264(MediaFormat.MIMETYPE_VIDEO_AVC, "H.264/AVC"),
@@ -107,6 +111,20 @@ object HardwareCodecSelector {
     }
 }
 
+enum class SubmitOutcome {
+    SUBMITTED,
+    INPUT_BUFFER_UNAVAILABLE,
+    NO_CODEC,
+    PAYLOAD_TOO_LARGE,
+    CODEC_EXCEPTION,
+}
+
+data class SubmitResult(
+    val outcome: SubmitOutcome,
+    val decodedCount: Int,
+    val releasedToSurfaceCount: Int,
+)
+
 data class DecoderStatsSnapshot(
     val activeCodecName: String?,
     val codecKind: VideoCodecKind?,
@@ -115,15 +133,25 @@ data class DecoderStatsSnapshot(
     val configuredWidth: Int,
     val configuredHeight: Int,
     val framesSubmitted: Long,
+    val inputBufferUnavailable: Long,
+    val framesDecoded: Long,
+    val framesReleasedToSurface: Long,
+    val framesConfirmedRendered: Long,
+    val confirmedRenderSupported: Boolean,
+    val cumulativeFramesReleased: Long,
+    val cumulativeFramesConfirmedRendered: Long,
     val framesRendered: Long,
     val decodeErrors: Long,
     val reconfigurations: Long,
     val surfaceSwaps: Long,
+    val framesPendingInDecoder: Int,
+    val surfaceAttached: Boolean,
 )
 
 /**
  * Hardware MediaCodec decoder wrapper supporting SurfaceView lifecycle swaps,
- * resolution changes, ProtectedBlank flushes, and strict HW-only enforcement.
+ * resolution changes, ProtectedBlank flushes, independent `OnFrameRenderedListener`
+ * presentation confirmation, per-session vs cumulative counters, and strict HW-only enforcement.
  */
 class HardwareVideoDecoder(
     private val allowSoftwareFallback: Boolean = false,
@@ -137,11 +165,27 @@ class HardwareVideoDecoder(
     private var outputWidth: Int = 0
     private var outputHeight: Int = 0
 
+    // Per-session counters (reset at each operational session boundary).
     private var framesSubmitted: Long = 0L
-    private var framesRendered: Long = 0L
+    private var inputBufferUnavailable: Long = 0L
+    private var framesDecoded: Long = 0L
+    private var framesReleasedToSurface: Long = 0L
+    private val framesConfirmedRendered = AtomicLong(0L)
     private var decodeErrors: Long = 0L
     private var reconfigurations: Long = 0L
     private var surfaceSwaps: Long = 0L
+    private var framesPendingInDecoder: Int = 0
+
+    // Process-lifetime cumulative counters.
+    private var cumulativeFramesReleased: Long = 0L
+    private val cumulativeFramesConfirmedRendered = AtomicLong(0L)
+
+    // Bounded FIFO mapping presentationTimeUs -> releaseStartNs for OnFrameRenderedListener latency.
+    private val pendingRenderedTimestamps = ArrayDeque<Pair<Long, Long>>(64)
+    private var renderListenerThread: HandlerThread? = null
+    private var renderListenerHandler: Handler? = null
+    @Volatile
+    private var confirmedRenderCallback: ((confirmedLatencyUs: Long) -> Unit)? = null
 
     @Synchronized
     fun ensureConfigured(
@@ -193,6 +237,34 @@ class HardwareVideoDecoder(
         }
 
         val instance = MediaCodec.createByCodecName(selection.codecName)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val handler = ensureRenderListenerHandler()
+            instance.setOnFrameRenderedListener(
+                { _, presentationTimeUs, _ ->
+                    framesConfirmedRendered.incrementAndGet()
+                    cumulativeFramesConfirmedRendered.incrementAndGet()
+                    var latencyUs = -1L
+                    synchronized(pendingRenderedTimestamps) {
+                        while (pendingRenderedTimestamps.isNotEmpty()) {
+                            val head = pendingRenderedTimestamps.peekFirst() ?: break
+                            if (head.first == presentationTimeUs) {
+                                pendingRenderedTimestamps.removeFirst()
+                                latencyUs = ((System.nanoTime() - head.second) / 1_000L).coerceAtLeast(0L)
+                                break
+                            } else if (head.first < presentationTimeUs) {
+                                pendingRenderedTimestamps.removeFirst()
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    if (latencyUs >= 0L) {
+                        confirmedRenderCallback?.invoke(latencyUs)
+                    }
+                },
+                handler,
+            )
+        }
         instance.configure(format, validSurface, null, 0)
         instance.start()
 
@@ -233,9 +305,42 @@ class HardwareVideoDecoder(
     }
 
     @Synchronized
+    fun setConfirmedRenderCallback(callback: ((Long) -> Unit)?) {
+        confirmedRenderCallback = callback
+    }
+
+    @Synchronized
+    fun resetSessionStats() {
+        framesSubmitted = 0L
+        inputBufferUnavailable = 0L
+        framesDecoded = 0L
+        framesReleasedToSurface = 0L
+        framesConfirmedRendered.set(0L)
+        decodeErrors = 0L
+        reconfigurations = 0L
+        surfaceSwaps = 0L
+        framesPendingInDecoder = 0
+        synchronized(pendingRenderedTimestamps) {
+            pendingRenderedTimestamps.clear()
+        }
+    }
+
+    @Synchronized
+    fun onSessionClosed() {
+        releaseCodecOnly()
+        synchronized(pendingRenderedTimestamps) {
+            pendingRenderedTimestamps.clear()
+        }
+    }
+
+    @Synchronized
     fun flush() {
         try {
             codec?.flush()
+            framesPendingInDecoder = 0
+            synchronized(pendingRenderedTimestamps) {
+                pendingRenderedTimestamps.clear()
+            }
         } catch (_: IllegalStateException) {
             decodeErrors++
         }
@@ -247,34 +352,49 @@ class HardwareVideoDecoder(
         presentationTimeUs: Long,
         isKeyframe: Boolean,
         onFrameRendered: (decodeUs: Long, presentUs: Long, presentMeasured: Boolean) -> Unit,
-    ): Boolean {
-        val active = codec ?: return false
+    ): SubmitResult {
+        val active = codec ?: return SubmitResult(SubmitOutcome.NO_CODEC, 0, 0)
         val startNs = System.nanoTime()
+        var decodedTotal = 0
+        var releasedTotal = 0
         return try {
+            // Pre-drain already decoded outputs before requesting an input buffer to reduce stalls.
+            val (preDec, preRel) = drainOutputs(active, startNs, onFrameRendered)
+            decodedTotal += preDec
+            releasedTotal += preRel
+
             val inputIndex = active.dequeueInputBuffer(10_000L)
             if (inputIndex < 0) {
-                return false
+                inputBufferUnavailable++
+                return SubmitResult(SubmitOutcome.INPUT_BUFFER_UNAVAILABLE, decodedTotal, releasedTotal)
             }
-            val inputBuffer: ByteBuffer = active.getInputBuffer(inputIndex) ?: return false
+            val inputBuffer: ByteBuffer = active.getInputBuffer(inputIndex)
+                ?: run {
+                    inputBufferUnavailable++
+                    return SubmitResult(SubmitOutcome.INPUT_BUFFER_UNAVAILABLE, decodedTotal, releasedTotal)
+                }
             inputBuffer.clear()
             if (payload.size > inputBuffer.remaining()) {
                 decodeErrors++
                 active.queueInputBuffer(inputIndex, 0, 0, presentationTimeUs, 0)
-                return false
+                return SubmitResult(SubmitOutcome.PAYLOAD_TOO_LARGE, decodedTotal, releasedTotal)
             }
             inputBuffer.put(payload)
             val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             active.queueInputBuffer(inputIndex, 0, payload.size, presentationTimeUs, flags)
             framesSubmitted++
+            framesPendingInDecoder++
 
-            drainOutputs(active, startNs, onFrameRendered)
-            true
+            val (postDec, postRel) = drainOutputs(active, startNs, onFrameRendered)
+            decodedTotal += postDec
+            releasedTotal += postRel
+            SubmitResult(SubmitOutcome.SUBMITTED, decodedTotal, releasedTotal)
         } catch (_: IllegalStateException) {
             decodeErrors++
-            false
+            SubmitResult(SubmitOutcome.CODEC_EXCEPTION, decodedTotal, releasedTotal)
         } catch (_: MediaCodec.CodecException) {
             decodeErrors++
-            false
+            SubmitResult(SubmitOutcome.CODEC_EXCEPTION, decodedTotal, releasedTotal)
         }
     }
 
@@ -282,8 +402,10 @@ class HardwareVideoDecoder(
         active: MediaCodec,
         submitStartNs: Long,
         onFrameRendered: (decodeUs: Long, presentUs: Long, presentMeasured: Boolean) -> Unit,
-    ) {
+    ): Pair<Int, Int> {
         val info = MediaCodec.BufferInfo()
+        var decoded = 0
+        var released = 0
         while (true) {
             val outIndex = active.dequeueOutputBuffer(info, 0L)
             when {
@@ -300,10 +422,27 @@ class HardwareVideoDecoder(
                 outIndex >= 0 -> {
                     val renderStartNs = System.nanoTime()
                     val canRender = activeSurface != null && info.size > 0
+                    if (info.size > 0) {
+                        framesDecoded++
+                        decoded++
+                    }
+                    if (framesPendingInDecoder > 0) {
+                        framesPendingInDecoder--
+                    }
+                    if (canRender) {
+                        synchronized(pendingRenderedTimestamps) {
+                            while (pendingRenderedTimestamps.size >= 64) {
+                                pendingRenderedTimestamps.removeFirst()
+                            }
+                            pendingRenderedTimestamps.addLast(info.presentationTimeUs to renderStartNs)
+                        }
+                    }
                     active.releaseOutputBuffer(outIndex, canRender)
                     val endNs = System.nanoTime()
                     if (canRender) {
-                        framesRendered++
+                        framesReleasedToSurface++
+                        cumulativeFramesReleased++
+                        released++
                     }
                     val decodeUs = ((renderStartNs - submitStartNs) / 1_000L).coerceAtLeast(0L)
                     val presentUs = if (canRender) {
@@ -315,6 +454,7 @@ class HardwareVideoDecoder(
                 }
             }
         }
+        return decoded to released
     }
 
     @Synchronized
@@ -326,21 +466,48 @@ class HardwareVideoDecoder(
         configuredWidth = outputWidth,
         configuredHeight = outputHeight,
         framesSubmitted = framesSubmitted,
-        framesRendered = framesRendered,
+        inputBufferUnavailable = inputBufferUnavailable,
+        framesDecoded = framesDecoded,
+        framesReleasedToSurface = framesReleasedToSurface,
+        framesConfirmedRendered = framesConfirmedRendered.get(),
+        confirmedRenderSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M,
+        cumulativeFramesReleased = cumulativeFramesReleased,
+        cumulativeFramesConfirmedRendered = cumulativeFramesConfirmedRendered.get(),
+        framesRendered = framesReleasedToSurface,
         decodeErrors = decodeErrors,
         reconfigurations = reconfigurations,
         surfaceSwaps = surfaceSwaps,
+        framesPendingInDecoder = framesPendingInDecoder,
+        surfaceAttached = activeSurface?.isValid == true,
     )
 
     @Synchronized
     fun release() {
         releaseCodecOnly()
         activeSurface = null
+        confirmedRenderCallback = null
+        renderListenerThread?.quitSafely()
+        renderListenerThread = null
+        renderListenerHandler = null
+        synchronized(pendingRenderedTimestamps) {
+            pendingRenderedTimestamps.clear()
+        }
+    }
+
+    private fun ensureRenderListenerHandler(): Handler {
+        val existing = renderListenerHandler
+        if (existing != null) return existing
+        val thread = HandlerThread("LumaBridgeFrameRendered").apply { start() }
+        val handler = Handler(thread.looper)
+        renderListenerThread = thread
+        renderListenerHandler = handler
+        return handler
     }
 
     private fun releaseCodecOnly() {
         val existing = codec ?: return
         codec = null
+        framesPendingInDecoder = 0
         try {
             existing.stop()
         } catch (_: IllegalStateException) {

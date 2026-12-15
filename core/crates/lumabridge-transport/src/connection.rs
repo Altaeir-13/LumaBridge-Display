@@ -1388,10 +1388,11 @@ impl OperationalConnection {
 
             match self.link.transport_kind() {
                 TransportKind::QuicDatagram => {
-                    // Pace per frame BEFORE emitting fragments so OS timer quantization never
-                    // stalls mid-frame and self-expires large IDRs against fragment_timeout_us.
+                    const DATAGRAM_BURST_CHUNK: usize = 8;
+                    // Pace per frame and micro-burst large multi-packet frames (e.g. IDRs) in
+                    // bounded 8-datagram chunks so kernel UDP buffers do not drop tail fragments.
                     let max_frame_pace = Duration::from_micros(
-                        (self.config.reassembly_config.fragment_timeout_us / 2).max(1_000),
+                        (self.config.reassembly_config.fragment_timeout_us / 4).max(1_000),
                     );
                     let delay = self
                         .pacer
@@ -1400,12 +1401,19 @@ impl OperationalConnection {
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
-                    for pkt in &prepared.packets {
-                        if let PeerTransportLink::Quic { link, .. } = &self.link {
-                            if let Err(err) = link.send_media_datagram(pkt) {
-                                self.notify_chain_broken_locked(Some(prepared.gop_id));
-                                return Err(err);
+                    let chunks = prepared.packets.chunks(DATAGRAM_BURST_CHUNK);
+                    let num_chunks = chunks.len();
+                    for (idx, chunk) in chunks.enumerate() {
+                        for pkt in chunk {
+                            if let PeerTransportLink::Quic { link, .. } = &self.link {
+                                if let Err(err) = link.send_media_datagram(pkt) {
+                                    self.notify_chain_broken_locked(Some(prepared.gop_id));
+                                    return Err(err);
+                                }
                             }
+                        }
+                        if num_chunks > 1 && idx + 1 < num_chunks {
+                            tokio::task::yield_now().await;
                         }
                     }
                 }

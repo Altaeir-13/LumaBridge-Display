@@ -832,6 +832,7 @@ dependencies = [
  "quinn",
  "rustls",
  "rustls-pki-types",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "zeroize",

@@ -159,16 +159,39 @@ fun ReceiverScreen(
             },
         )
 
-        if (state.sessionState == SessionUiState.PROTECTED_BLANK ||
-            state.blankState != ProtectedBlankState.NORMAL
-        ) {
+        val protectedOverlayText = when (state.sessionState) {
+            SessionUiState.PROTECTED_BLANK -> "Protected Content Blanked — Content Hidden"
+            SessionUiState.RECOVERING_IDR -> "Recovering Stream — Awaiting IDR Keyframe"
+            else -> null
+        }
+
+        if (protectedOverlayText != null) {
             Box(
                 modifier = Modifier.fillMaxSize().background(Color.Black),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "Protected Content Blanked — Awaiting Recovery Keyframe",
+                    text = protectedOverlayText,
                     color = Color.White,
+                )
+            }
+        } else if (state.sessionState != SessionUiState.STREAMING) {
+            val statusText = when (state.sessionState) {
+                SessionUiState.IDLE -> "Idle — Tap Start to Listen"
+                SessionUiState.LISTENING -> "Awaiting Sender Connection"
+                SessionUiState.PAIRING_PROMPT -> "Pairing Approval Required"
+                SessionUiState.RECONNECTING -> "Reconnecting Receiver Session..."
+                SessionUiState.DISCONNECTED -> "Session Disconnected"
+                SessionUiState.ERROR -> "Receiver Error"
+                else -> state.sessionState.name
+            }
+            Box(
+                modifier = Modifier.fillMaxSize().background(Color.Black),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = statusText,
+                    color = Color.LightGray,
                 )
             }
         }
@@ -221,7 +244,9 @@ private fun ControlOverlay(
                 text = "Network: $netSummary | " +
                     "Decoder: ${state.decoderStats.activeCodecName ?: "idle"} " +
                     "(HW=${state.decoderStats.isHardwareAccelerated}, " +
-                    "rendered=${state.decoderStats.framesRendered})",
+                    "rendered=${state.decoderStats.framesReleasedToSurface}, " +
+                    "confirmed=${state.decoderStats.framesConfirmedRendered}, " +
+                    "totalRel=${state.decoderStats.cumulativeFramesReleased})",
                 style = MaterialTheme.typography.bodySmall,
             )
             state.endpoints?.let { ep ->
@@ -278,7 +303,10 @@ private fun ControlOverlay(
                     onCheckedChange = onAutoReconnectChanged,
                 )
                 Spacer(modifier = Modifier.weight(1f))
-                if (state.sessionState == SessionUiState.IDLE || state.sessionState == SessionUiState.ERROR) {
+                if (state.sessionState == SessionUiState.IDLE ||
+                    state.sessionState == SessionUiState.DISCONNECTED ||
+                    state.sessionState == SessionUiState.ERROR
+                ) {
                     Button(onClick = onStart) { Text("Start") }
                 } else {
                     OutlinedButton(onClick = onStop) { Text("Stop") }
