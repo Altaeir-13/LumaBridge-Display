@@ -1477,26 +1477,25 @@ fn bitrate_advisor_decrease_cooldown_and_hysteresis_prevent_sawtooth_collapse() 
         .expect("first heavy congestion sample must reduce bitrate");
     assert_eq!(first_drop, 11_250_000);
 
-    // Consecutive 100ms burst samples inside the 350ms decrease cooldown must NOT cascade-cut.
-    assert_eq!(advisor.update(&heavy_snap, 210_000), None);
-    assert_eq!(advisor.update(&heavy_snap, 320_000), None);
+    // Samples inside the 100ms cooldown must NOT cascade-cut.
+    assert_eq!(advisor.update(&heavy_snap, 150_000), None);
     assert_eq!(advisor.current_bitrate_bps(), 11_250_000);
 
-    // Probing near prior loss ceiling (15M) uses damped step (<= 250k instead of 1.5M).
+    // Probing near prior loss ceiling (15M) uses damped step (<= 500k instead of 1.5M).
     let clean_snap = CongestionSnapshot {
         packet_loss_ppm: 0,
         rtt_us: 5_000,
         tx_queue_frames: 0,
         ..CongestionSnapshot::default()
     };
-    let mut now_us = 450_000u64;
+    let mut now_us = 250_000u64;
     let mut probe_steps = Vec::new();
     for _ in 0..10 {
         let before = advisor.current_bitrate_bps();
         if let Some(after) = advisor.update(&clean_snap, now_us) {
             probe_steps.push(after - before);
         }
-        now_us += 260_000;
+        now_us += 150_000;
     }
     assert!(
         !probe_steps.is_empty(),

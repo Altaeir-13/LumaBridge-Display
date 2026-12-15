@@ -60,8 +60,8 @@ impl BitrateAdvisor {
             last_decrease_us: 0,
             last_increase_us: 0,
             last_loss_bps: None,
-            decrease_cooldown_us: 350_000,
-            increase_cooldown_us: 250_000,
+            decrease_cooldown_us: 100_000,
+            increase_cooldown_us: 100_000,
             clean_intervals: 0,
         }
     }
