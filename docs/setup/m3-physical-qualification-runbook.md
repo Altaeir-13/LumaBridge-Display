@@ -10,9 +10,9 @@
 | Role | Equipment | Current Status | Constraints |
 |---|---|---|---|
 | **Primary Win11 Host / Reference Receiver** | Desktop Windows 11 + NVIDIA RTX 3060 Ti | **Available** | Keep `LumaBridgeIddDriver` (`ROOT\DISPLAY\0000`) M2 baseline intact. |
-| **Linux M2 Regression Receiver** | Arch Linux Notebook (Intel iGPU VA-API) | **Available & Preserved** | **Do NOT** install Windows, alter partitions, recreate revoked SSH keys, or install drivers on this notebook without explicit authorization. |
-| **Non-NVIDIA Win11 Sender + 2nd Win11 Host** | Third-party AMD GPU PC *(prioritized)* | **Potentially accessible** | Pending explicit owner authorization and hardware/driver confirmation. |
-| **Android 10+ Receiver + USB Cable** | Physical ARM64 Android device + USB data cable | **Pending confirmation** | Availability not yet confirmed by project owner. Root NOT required; ADB is dev/diagnostic only. |
+| **Linux M2 Regression Receiver** | Arch Linux Notebook (Intel iGPU VA-API) + Direct Ethernet Cable | **Available & Preserved** | **Do NOT** install Windows, alter partitions, recreate revoked SSH keys, or install drivers on this notebook without explicit authorization. |
+| **Non-NVIDIA Win11 Sender + 2nd Win11 Host** | Third-party AMD GPU PC *(prioritized)* | **Pending authorization** | Authorization and hardware/driver confirmation still pending; do not block Front A/B on AMD access. |
+| **Android 10+ Receiver + USB Cable** | Physical ARM64 Android device + USB data cable | **Available** | Root NOT required; ADB authorized only for install/inventory/diagnostics. Operational USB IP must be qualified via USB Tethering without ADB dependency. |
 | **Windows 10 `19041+` Host** | *(Not required for M3 closure)* | **Unavailable** | Normative M3 scope only requires the feasibility spike ([m3-windows10-iddcx-feasibility.md](../../docs/architecture/m3-windows10-iddcx-feasibility.md)); Win10 remains **not supported for real extension** until physically qualified. |
 
 ---
@@ -55,3 +55,45 @@ Stage from clean `origin/dev` (external to Git under `D:\Coding\LumaBridge-M3\ar
 7. **Prolonged Stability Qualification (`>= 15–30 min`):**
    - **Important:** The 600-frame (`~2.4–10 s`) encoder soak is a micro-benchmark, **NOT** prolonged stability qualification.
    - Run `>= 15–30 min` continuous `1080p60` sessions on Windows-to-Windows and Windows-to-Android while sampling process `WorkingSet64`, `HandleCount`, VRAM, FPS, stage p50/p95/p99 latencies, and drop counts. Confirm bounded memory/handles and clean teardown.
+
+---
+
+## 4. Exact Command Matrix: `Windows 11 → Arch Linux Intel` & Third-Party AMD PC
+
+### A. Arch Linux Intel Receiver (`Invoke-M2LinuxReceiverHarness.fish`)
+Run on the preserved Arch Linux notebook (set `--fw-timeout 2400` for 15–30 min prolonged stability runs):
+```fish
+fish scripts/m2/Invoke-M2LinuxReceiverHarness.fish --peer-ip <WIN_IP> --pair-port 42421 --transport quic-datagram --fw-timeout 2400
+```
+
+### B. Windows 11 Host (`Invoke-M2WindowsHostHarness.ps1`)
+| Scenario | Flags over `Invoke-M2WindowsHostHarness.ps1` |
+|---|---|
+| `EXTEND + NVENC` (Wi-Fi / Ethernet) | `-Mode Qualification -QualificationProfile 15s -Transport quic-datagram` *(uses `--require-nvenc`)* |
+| `EXTEND + MF HW MFT` | `-Mode Qualification -QualificationProfile 15s -EncoderBackend mf-hw` *(uses `--require-hardware-encoder`)* |
+| `MIRROR (Monitor) + NVENC` | `-Mode Qualification -QualificationProfile 15s -SourceMode mirror -MirrorMonitor 0` *(uses `--require-nvenc`)* |
+| `MIRROR (Monitor) + MF HW MFT` | `-Mode Qualification -QualificationProfile 15s -SourceMode mirror -MirrorMonitor 0 -EncoderBackend mf-hw` *(uses `--require-hardware-encoder`)* |
+| `MIRROR (Isolated WGC Window)` | `-Mode Normal -DurationMs 15000 -SourceMode mirror -MirrorWindowHwnd <0xHWND> -EncoderBackend auto` *(uses `--require-hardware-encoder`)* |
+| `ProtectedBlank + IDR Recovery` | Add `-ProtectedBlankAtMs 5000 -ProtectedBlankHoldMs 1500` |
+| `Prolonged Stability (15–30 min)` | `-Mode Qualification -QualificationProfile Custom -DurationMs 1800000` (with Linux `--fw-timeout 2400`) |
+
+### C. Non-Destructive Third-Party AMD PC Procedure (Pending Authorization)
+1. **Hardware/Driver Inventory (no driver installation):** `Get-CimInstance Win32_VideoController | Select-Object Name, PNPDeviceID, DriverVersion`
+2. **MF HW MFT Verification:** `MultiGpuEncoderTests.exe --run-gpu-tests --soak-frames 600` (confirm `vendor=0x1002`, `HardwareEncoded=1`, `SoftwareFallbackUsed=0`).
+3. **Driverless Two-Device `MIRROR` + Windows Receiver:** run `Invoke-M2WindowsHostHarness.ps1 -SourceMode mirror -EncoderBackend mf-hw` and `lumabridge-windows-receiver.exe --windowed` without installing `LumaBridgeIddDriver`.
+
+---
+
+## 5. Front B: Windows 11 → Android Physical Qualification (`app-debug.apk`)
+1. **Non-Destructive Inventory (ADB, dev/diagnostic only):**
+   - `adb devices -l`, `ro.product.manufacturer`, `ro.product.model`, `ro.build.version.release`, `ro.build.version.sdk`, `ro.product.cpu.abi`, hardware `MediaCodec` H.264 decoder check, USB tethering availability.
+2. **Wi-Fi / LAN & Lifecycle:**
+   - Install `app-debug.apk` (`adb install -r`), pair with PIN + bilateral consent, verify `1080p60` hardware `MediaCodec` + `SurfaceView`, rotation/resize, `ProtectedBlank` + IDR recovery, disconnect/reconnect, and `>= 15–30 min` prolonged stability.
+3. **Rootless USB Tethering IP (No ADB Dependency):**
+   - Disable USB debugging / unplug ADB dependency, enable Android **USB Tethering**, verify peer IP via `scripts/m3/Find-LumaBridgeUsbAndroidInterface.ps1`, and run authenticated QUIC/TLS 1.3 streaming.
+
+---
+
+## 6. Known CI Observation: Shared-Runner Xvfb Pacing Flake (`ci-m2-linux-receiver.yml`)
+- **Observed Cause:** On GitHub-hosted `ubuntu-24.04` runners without GPU acceleration, `xvfb-run` software presentation (`present p50=13.6 ms, p95=15.5 ms`) combined with software `libavcodec` decode (`2.4–7.8 ms`) can briefly stall on noisy runners, filling the bounded `8`-slot `ffi_queue` (`events_dropped_overflow=3`, `frames_decoded=9 < 20`, e.g. run `49535543988`).
+- **Policy:** Keep the normative `>= 20` decoded frames and `>= 25` delivered frames assertions unchanged; never suppress failures or lower thresholds. Record the run ID and inspect `--log-failed` before rerunning only when confirmed as this exact Xvfb pacing signature.

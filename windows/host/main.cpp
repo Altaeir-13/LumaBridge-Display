@@ -202,7 +202,8 @@ PrintUsage()
         "  --mirror-capture-selftest        Verify continuous monitor mirroring + isolated WGC window capture\n"
         "  --mirror-window-hwnd <hex>       Optional HWND target for --source-mode mirror\n"
         "  --nvenc                          Encode incoming GPU frames to H.264 via NVENC\n"
-        "  --require-nvenc                  Require active NVENC H.264 output for success exit code\n"
+        "  --require-nvenc                  Require active NVENC H.264 output for success exit code (incompatible with --encoder-backend mf-hw)\n"
+        "  --require-hardware-encoder       Require active hardware-accelerated video encoder output (NVENC or verified MF HW MFT)\n"
         "  --nvenc-bitrate-bps <bps>        NVENC CBR bitrate in bps (default: 15000000)\n"
         "  --nvenc-gop <frames>             NVENC GOP / IDR interval in frames (default: 120)\n"
         "  --nvenc-force-idr-every <n>      Explicitly request IDR every N encoded frames (default: 0)\n"
@@ -226,12 +227,16 @@ PrintUsage()
         "  --min-nvenc-encoded-frames <n>   Minimum NVENC encoded frames required when --require-nvenc\n"
         "  --min-nvenc-encode-ratio <r>     Minimum NvencFramesEncoded/FramesValid ratio [0..1] when --require-nvenc\n"
         "  --max-nvenc-drop-ratio <r>       Maximum drop ratio (Dropped+QueueDrops)/Submitted [0..1] when --require-nvenc\n"
+        "  --min-hardware-encoded-frames <n> Minimum hardware encoded frames required when --require-hardware-encoder\n"
+        "  --min-hardware-encode-ratio <r>   Minimum FramesEncoded/FramesValid ratio [0..1] when --require-hardware-encoder\n"
+        "  --max-hardware-drop-ratio <r>     Maximum hardware encoder drop ratio [0..1] when --require-hardware-encoder\n"
         "  --json-summary <path>            Write non-visual telemetry summary JSON to file\n"
         "  --quiet                          Suppress per-frame console output\n"
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
         "  --ffi-poc-selftest               Run isolated M1.1 FFI PoC self-test and exit\n"
         "  --m2-nvenc-loopback-selftest     Run M2 D3D11 + NVENC -> QUIC/TLS -> Decode loopback test\n"
         "  --m3-mf-hw-loopback-selftest     Run M3 D3D11 + MF HW MFT -> QUIC/TLS -> Decode loopback test\n"
+        "  --m3-mirror-protected-blank-selftest Run M3 MIRROR + MF HW + ProtectedBlank + IDR recovery loopback test\n"
         "  --lan-remote <ip>                Pair & stream live NVENC H.264 frames over LAN to Linux receiver\n"
         "  --lan-pair-port <port>           Receiver pairing port (required with --lan-remote)\n"
         "  --lan-op-port <port>             Receiver operational port (defaults to --lan-pair-port)\n"
@@ -997,6 +1002,7 @@ WriteJsonSummary(
         << "  \"GateEvaluation\": {\n"
         << "    \"RequireGpuShared\": " << (gateConfig.RequireGpuShared ? "true" : "false") << ",\n"
         << "    \"RequireNvenc\": " << (gateConfig.RequireNvenc ? "true" : "false") << ",\n"
+        << "    \"RequireHardwareEncoder\": " << (gateConfig.RequireHardwareEncoder ? "true" : "false") << ",\n"
         << "    \"VerifyH264Decode\": " << (gateConfig.VerifyH264Decode ? "true" : "false") << ",\n"
         << "    \"RequireVirtualStimulus\": " << (gateConfig.RequireVirtualStimulus ? "true" : "false") << ",\n"
         << "    \"RequestedStimulusBackend\": \"" << EscapeJsonString(lumabridge::host::StimulusBackendToString(gateConfig.RequestedStimulusBackend)) << "\",\n"
@@ -1006,6 +1012,9 @@ WriteJsonSummary(
         << "    \"MinNvencEncodedFrames\": " << gateConfig.MinNvencEncodedFrames << ",\n"
         << "    \"MinNvencEncodeRatio\": " << gateConfig.MinNvencEncodeRatio << ",\n"
         << "    \"MaxNvencDropRatio\": " << gateConfig.MaxNvencDropRatio << ",\n"
+        << "    \"MinHardwareEncodedFrames\": " << gateConfig.MinHardwareEncodedFrames << ",\n"
+        << "    \"MinHardwareEncodeRatio\": " << gateConfig.MinHardwareEncodeRatio << ",\n"
+        << "    \"MaxHardwareDropRatio\": " << gateConfig.MaxHardwareDropRatio << ",\n"
         << "    \"IntegrityOk\": " << (gateEval.IntegrityOk ? "true" : "false") << ",\n"
         << "    \"MinFramesOk\": " << (gateEval.MinFramesOk ? "true" : "false") << ",\n"
         << "    \"MaxTargetOk\": " << (gateEval.MaxTargetOk ? "true" : "false") << ",\n"
@@ -1014,6 +1023,7 @@ WriteJsonSummary(
         << "    \"TransportContractOk\": " << (gateEval.TransportContractOk ? "true" : "false") << ",\n"
         << "    \"GpuTransportOk\": " << (gateEval.GpuTransportOk ? "true" : "false") << ",\n"
         << "    \"NvencOk\": " << (gateEval.NvencOk ? "true" : "false") << ",\n"
+        << "    \"HardwareEncoderOk\": " << (gateEval.HardwareEncoderOk ? "true" : "false") << ",\n"
         << "    \"H264DecodeOk\": " << (gateEval.H264DecodeOk ? "true" : "false") << ",\n"
         << "    \"H264PsnrOk\": " << (gateEval.H264PsnrOk ? "true" : "false") << ",\n"
         << "    \"TimestampsOk\": " << (gateEval.TimestampsOk ? "true" : "false") << ",\n"
@@ -1031,6 +1041,9 @@ WriteJsonSummary(
             << "    \"Backend\": \"" << lumabridge::host::EncoderBackendKindToString(videoEncoderSnap->ActiveBackend) << "\",\n"
             << "    \"Codec\": \"" << lumabridge::host::VideoCodecToString(videoEncoderSnap->Codec) << "\",\n"
             << "    \"AdapterVendorId\": " << videoEncoderSnap->Adapter.VendorId << ",\n"
+            << "    \"AdapterDeviceId\": " << videoEncoderSnap->Adapter.DeviceId << ",\n"
+            << "    \"AdapterLuidHigh\": " << videoEncoderSnap->Adapter.AdapterLuid.HighPart << ",\n"
+            << "    \"AdapterLuidLow\": " << videoEncoderSnap->Adapter.AdapterLuid.LowPart << ",\n"
             << "    \"AdapterDescription\": \"" << EscapeJsonString(videoEncoderSnap->Adapter.Description) << "\",\n"
             << "    \"FallbackPolicy\": \"" << lumabridge::host::EncoderFallbackPolicyToString(videoEncoderSnap->FallbackPolicy) << "\",\n"
             << "    \"HardwareEncoded\": " << (videoEncoderSnap->HardwareEncoded ? "true" : "false") << ",\n"
@@ -1038,10 +1051,15 @@ WriteJsonSummary(
             << "    \"ZeroCopyInput\": " << (videoEncoderSnap->ZeroCopyInput ? "true" : "false") << ",\n"
             << "    \"CrossAdapterStagingUsed\": " << (videoEncoderSnap->CrossAdapterStagingUsed ? "true" : "false") << ",\n"
             << "    \"SoftwareFallbackUsed\": " << (videoEncoderSnap->SoftwareFallbackUsed ? "true" : "false") << ",\n"
+            << "    \"AdapterLuidMatched\": " << (videoEncoderSnap->AdapterLuidMatched ? "true" : "false") << ",\n"
+            << "    \"HardwareUrlPresent\": " << (videoEncoderSnap->HardwareUrlPresent ? "true" : "false") << ",\n"
+            << "    \"D3d11AwareVerified\": " << (videoEncoderSnap->D3d11AwareVerified ? "true" : "false") << ",\n"
             << "    \"FramesSubmitted\": " << videoEncoderSnap->FramesSubmitted << ",\n"
             << "    \"FramesEncoded\": " << videoEncoderSnap->FramesEncoded << ",\n"
             << "    \"KeyFramesEncoded\": " << videoEncoderSnap->KeyFramesEncoded << ",\n"
             << "    \"DroppedFrames\": " << videoEncoderSnap->DroppedFrames << ",\n"
+            << "    \"EncodedQueueDrops\": " << videoEncoderSnap->EncodedQueueDrops << ",\n"
+            << "    \"TotalBitstreamBytes\": " << videoEncoderSnap->TotalBitstreamBytes << ",\n"
             << "    \"DynamicBitrateChangesSucceeded\": " << videoEncoderSnap->DynamicBitrateChangesSucceeded << ",\n"
             << "    \"DynamicBitrateChangesFailed\": " << videoEncoderSnap->DynamicBitrateChangesFailed << ",\n"
             << "    \"ForceIdrRequests\": " << videoEncoderSnap->ForceIdrRequests << ",\n"
@@ -1101,6 +1119,7 @@ wmain(
     bool mirrorCaptureSelftest = false;
     bool enableNvenc = false;
     bool requireNvenc = false;
+    bool requireHardwareEncoder = false;
     uint32_t nvencBitrateBps = 15000000U;
     uint32_t nvencGopLength = 120U;
     uint32_t nvencForceIdrEvery = 0U;
@@ -1309,6 +1328,11 @@ wmain(
         {
             enableNvenc = true;
             requireNvenc = true;
+        }
+        else if (arg == L"--require-hardware-encoder")
+        {
+            enableNvenc = true;
+            requireHardwareEncoder = true;
         }
         else if (arg == L"--nvenc-bitrate-bps" && (i + 1) < argc)
         {
@@ -1524,6 +1548,36 @@ wmain(
             }
             gateConfig.MaxNvencDropRatio = val;
         }
+        else if (arg == L"--min-hardware-encoded-frames" && (i + 1) < argc)
+        {
+            uint64_t val = 0ULL;
+            if (!ParseUnsigned64(argv[++i], val))
+            {
+                std::fprintf(stderr, "Invalid --min-hardware-encoded-frames value.\n");
+                return EXIT_FAILURE;
+            }
+            gateConfig.MinHardwareEncodedFrames = val;
+        }
+        else if (arg == L"--min-hardware-encode-ratio" && (i + 1) < argc)
+        {
+            double val = 0.0;
+            if (!ParseDouble(argv[++i], val) || val < 0.0 || val > 1.0)
+            {
+                std::fprintf(stderr, "Invalid --min-hardware-encode-ratio value (must be 0.0..1.0).\n");
+                return EXIT_FAILURE;
+            }
+            gateConfig.MinHardwareEncodeRatio = val;
+        }
+        else if (arg == L"--max-hardware-drop-ratio" && (i + 1) < argc)
+        {
+            double val = 1.0;
+            if (!ParseDouble(argv[++i], val) || val < 0.0 || val > 1.0)
+            {
+                std::fprintf(stderr, "Invalid --max-hardware-drop-ratio value (must be 0.0..1.0).\n");
+                return EXIT_FAILURE;
+            }
+            gateConfig.MaxHardwareDropRatio = val;
+        }
         else if (arg == L"--json-summary" && (i + 1) < argc)
         {
             jsonSummaryPath = argv[++i];
@@ -1544,6 +1598,10 @@ wmain(
         else if (arg == L"--m3-mf-hw-loopback-selftest")
         {
             return lumabridge::host::RunM3MfHardwareLoopbackSelfTest();
+        }
+        else if (arg == L"--m3-mirror-protected-blank-selftest")
+        {
+            return lumabridge::host::RunM3MirrorProtectedBlankSelfTest();
         }
         else if (arg == L"--lan-remote" && (i + 1) < argc)
         {
@@ -1632,6 +1690,22 @@ wmain(
             PrintUsage();
             return EXIT_FAILURE;
         }
+    }
+
+    if (requireNvenc && explicitEncoderBackendSet &&
+        requestedEncoderBackend == lumabridge::host::EncoderBackendKind::MediaFoundationHardware)
+    {
+        std::fprintf(
+            stderr,
+            "[LB-HOST] Incompatible flags: --require-nvenc cannot be combined with --encoder-backend mf-hw; use --require-hardware-encoder instead.\n");
+        return EXIT_FAILURE;
+    }
+    if (requireNvenc && requestedCodec == lumabridge::host::VideoCodec::Hevc)
+    {
+        std::fprintf(
+            stderr,
+            "[LB-HOST] Incompatible flags: --require-nvenc supports H.264 only; use --encoder-backend mf-hw --codec hevc --require-hardware-encoder.\n");
+        return EXIT_FAILURE;
     }
 
     if (mirrorListMonitors)
@@ -1836,6 +1910,11 @@ wmain(
     gateConfig.RequireGpuShared = requireGpuShared;
     gateConfig.EnableNvenc = enableNvenc;
     gateConfig.RequireNvenc = requireNvenc;
+    gateConfig.EnableHardwareEncoder = enableNvenc;
+    gateConfig.RequireHardwareEncoder = requireHardwareEncoder;
+    gateConfig.RequestedEncoderBackend = explicitEncoderBackendSet
+        ? requestedEncoderBackend
+        : lumabridge::host::EncoderBackendKind::Nvenc;
     gateConfig.VerifyH264Decode = verifyH264Decode;
     gateConfig.VerifyH264Psnr = verifyH264Psnr;
     gateConfig.RequireVirtualStimulus = requireVirtualStimulus;
@@ -1979,6 +2058,7 @@ wmain(
                     preCfg);
                 if (SUCCEEDED(preEncHr))
                 {
+                    nvencAdapter.SetAdapterIdentityFromDevice(consumer.GetD3d11Device());
                     nvencInitialized = true;
                     nvencBoundDevice = consumer.GetD3d11Device();
                     nvencWidth = prewarmWidth;
@@ -2173,6 +2253,40 @@ wmain(
                     }
                 }
 
+#ifdef LUMABRIDGE_ENABLE_FFI_POC
+                if (lanStreamer.IsRunning() &&
+                    lanProtectedBlankAtMs > 0U &&
+                    !midSessionBlankSent)
+                {
+                    const uint64_t nowQpc = QueryHostQpcNow();
+                    const uint64_t elapsedMs =
+                        (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000ULL) / qpcFreqSafe) : 0ULL;
+                    const uint64_t nowUs =
+                        (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000000ULL) / qpcFreqSafe) : 0ULL;
+                    if (elapsedMs >= static_cast<uint64_t>(lanProtectedBlankAtMs))
+                    {
+                        if (lanStreamer.SendProtectedBlank(nowUs))
+                        {
+                            ++midSessionProtectedBlanksSent;
+                            midSessionBlankSent = true;
+                            midSessionBlankHoldActive = true;
+                            midSessionBlankReleaseQpc =
+                                nowQpc + ((static_cast<uint64_t>(lanProtectedBlankHoldMs) * qpcFreqSafe) / 1000ULL);
+                            if (activeEncoder != nullptr)
+                            {
+                                lumabridge::host::EncodedFramePacket discardPkt{};
+                                while (activeEncoder->TryPopEncodedFrame(discardPkt)) {}
+                                activeEncoder->RequestForceIdr();
+                            }
+                            std::printf(
+                                "[LB-HOST] Mid-session ProtectedBlank sent at %llums, holding video for %ums\n",
+                                static_cast<unsigned long long>(elapsedMs),
+                                lanProtectedBlankHoldMs);
+                        }
+                    }
+                }
+#endif
+
                 const lumabridge::host::MirrorFrameResult frame = mirrorSource.AcquireNextFrame();
                 if (frame.Status == lumabridge::host::MirrorFrameStatus::TimeoutNoNewFrame)
                 {
@@ -2189,10 +2303,13 @@ wmain(
                             const uint64_t nowUs = ((QueryHostQpcNow() - lanStartQpc) * 1000000ULL) / qpcFreqSafe;
                             (void)lanStreamer.SendProtectedBlank(nowUs);
                             ++midSessionProtectedBlanksSent;
+                            midSessionBlankWaitingForIdr = true;
                         }
 #endif
                         if (activeEncoder != nullptr)
                         {
+                            lumabridge::host::EncodedFramePacket discardPkt{};
+                            while (activeEncoder->TryPopEncodedFrame(discardPkt)) {}
                             activeEncoder->RequestForceIdr();
                         }
                     }
@@ -2253,6 +2370,7 @@ wmain(
                             nvencLastHr = (!nvencInitialized || nvencBoundDevice != mDev)
                                 ? nvencEncoder.Initialize(mDev, mCtx, nvCfg)
                                 : nvencEncoder.ReconstructSession(mDev, mCtx, &nvCfg);
+                            nvencAdapter.SetAdapterIdentityFromDevice(mDev);
                             activeEncoder = &nvencAdapter;
                             nvencInitialized = SUCCEEDED(nvencLastHr);
                             nvencInitFatal = FAILED(nvencLastHr);
@@ -2307,23 +2425,77 @@ wmain(
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
                                 if (lanStreamer.IsRunning())
                                 {
-                                    bool remoteForceIdr = false;
-                                    uint32_t newBitrateBps = 0U;
-                                    bool remoteClosed = false;
-                                    (void)lanStreamer.SubmitEncodedPacket(
-                                        pkt, hostQpcFreq, lanStartQpc,
-                                        &remoteForceIdr, &newBitrateBps, &remoteClosed);
-                                    if (remoteForceIdr)
+                                    const uint64_t nowQpc = QueryHostQpcNow();
+                                    const uint64_t elapsedMs =
+                                        (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000ULL) / qpcFreqSafe) : 0ULL;
+                                    const uint64_t nowUs =
+                                        (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000000ULL) / qpcFreqSafe) : 0ULL;
+
+                                    if (lanProtectedBlankAtMs > 0U &&
+                                        !midSessionBlankSent &&
+                                        elapsedMs >= static_cast<uint64_t>(lanProtectedBlankAtMs))
                                     {
-                                        activeEncoder->RequestForceIdr();
+                                        if (lanStreamer.SendProtectedBlank(nowUs))
+                                        {
+                                            ++midSessionProtectedBlanksSent;
+                                            midSessionBlankSent = true;
+                                            midSessionBlankHoldActive = true;
+                                            midSessionBlankReleaseQpc =
+                                                nowQpc + ((static_cast<uint64_t>(lanProtectedBlankHoldMs) * qpcFreqSafe) / 1000ULL);
+                                            std::printf(
+                                                "[LB-HOST] Mid-session ProtectedBlank sent at %llums, holding video for %ums\n",
+                                                static_cast<unsigned long long>(elapsedMs),
+                                                lanProtectedBlankHoldMs);
+                                        }
                                     }
-                                    if (newBitrateBps >= 1000000U)
+
+                                    bool skipSubmitForBlankHold = false;
+                                    if (midSessionBlankHoldActive)
                                     {
-                                        (void)activeEncoder->SetTargetBitrateBps(newBitrateBps);
+                                        if (nowQpc < midSessionBlankReleaseQpc)
+                                        {
+                                            skipSubmitForBlankHold = true;
+                                        }
+                                        else
+                                        {
+                                            midSessionBlankHoldActive = false;
+                                            midSessionBlankWaitingForIdr = true;
+                                            activeEncoder->RequestForceIdr();
+                                        }
                                     }
-                                    if (remoteClosed)
+
+                                    if (!skipSubmitForBlankHold && midSessionBlankWaitingForIdr)
                                     {
-                                        (void)SetEvent(stopEvent);
+                                        if (pkt.IsKeyFrame)
+                                        {
+                                            midSessionBlankWaitingForIdr = false;
+                                        }
+                                        else
+                                        {
+                                            skipSubmitForBlankHold = true;
+                                        }
+                                    }
+
+                                    if (!skipSubmitForBlankHold)
+                                    {
+                                        bool remoteForceIdr = false;
+                                        uint32_t newBitrateBps = 0U;
+                                        bool remoteClosed = false;
+                                        (void)lanStreamer.SubmitEncodedPacket(
+                                            pkt, hostQpcFreq, lanStartQpc,
+                                            &remoteForceIdr, &newBitrateBps, &remoteClosed);
+                                        if (remoteForceIdr)
+                                        {
+                                            activeEncoder->RequestForceIdr();
+                                        }
+                                        if (newBitrateBps >= 1000000U)
+                                        {
+                                            (void)activeEncoder->SetTargetBitrateBps(newBitrateBps);
+                                        }
+                                        if (remoteClosed)
+                                        {
+                                            (void)SetEvent(stopEvent);
+                                        }
                                     }
                                 }
 #endif
@@ -2338,11 +2510,16 @@ wmain(
             }
         }
         metrics = mirrorSource.GetMetricsSnapshot();
+        mirrorSnap = mirrorSource.GetMirrorMetricsSnapshot();
+        hasMirrorSnap = true;
+        if (mirrorSnap.Width > 0U && mirrorSnap.Height > 0U)
+        {
+            metrics.LastFrameWidth = mirrorSnap.Width;
+            metrics.LastFrameHeight = mirrorSnap.Height;
+        }
         metrics.FrameTargetReached = (config.MaxFrames > 0ULL && metrics.FramesValid >= config.MaxFrames);
         metrics.DurationTargetReached = (config.MaxDurationMs > 0U &&
             metrics.TotalConnectedDurationUs >= static_cast<uint64_t>(config.MaxDurationMs) * 1000ULL);
-        mirrorSnap = mirrorSource.GetMirrorMetricsSnapshot();
-        hasMirrorSnap = true;
     }
     else
     {
@@ -2478,6 +2655,7 @@ wmain(
                     {
                         nvencLastHr = nvencEncoder.ReconstructSession(d3dDevice, d3dContext, &nvCfg);
                     }
+                    nvencAdapter.SetAdapterIdentityFromDevice(d3dDevice);
                     activeEncoder = &nvencAdapter;
                     nvencInitialized = SUCCEEDED(nvencLastHr);
                     nvencInitFatal = FAILED(nvencLastHr);
@@ -2739,7 +2917,16 @@ wmain(
 
     stimulus.Stop();
     const lumabridge::host::StimulusMetricsSnapshot stimSnap = stimulus.GetMetricsSnapshot();
-    const lumabridge::host::NvencMetricsSnapshot nvencSnap = nvencEncoder.GetMetricsSnapshot();
+    lumabridge::host::NvencMetricsSnapshot nvencSnap = nvencEncoder.GetMetricsSnapshot();
+    if (multiGpuEncoder != nullptr &&
+        multiGpuEncoder->GetBackendKind() == lumabridge::host::EncoderBackendKind::Nvenc)
+    {
+        const auto* nvAdapter = dynamic_cast<const lumabridge::host::NvencVideoEncoderAdapter*>(multiGpuEncoder.get());
+        if (nvAdapter != nullptr)
+        {
+            nvencSnap = nvAdapter->RawNvencEncoder().GetMetricsSnapshot();
+        }
+    }
     const bool hasVideoEncoderSnap = (activeEncoder != nullptr && enableNvenc);
     const lumabridge::host::VideoEncoderMetricsSnapshot videoEncoderSnap =
         hasVideoEncoderSnap ? activeEncoder->GetMetricsSnapshot() : lumabridge::host::VideoEncoderMetricsSnapshot{};
@@ -2791,7 +2978,8 @@ wmain(
         gateConfig,
         nvencInitFatal,
         nvencLastHr,
-        runHr);
+        runHr,
+        hasVideoEncoderSnap ? &videoEncoderSnap : nullptr);
 
     const bool jsonOk = WriteJsonSummary(
         jsonSummaryPath,

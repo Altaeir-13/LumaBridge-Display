@@ -186,7 +186,13 @@ public:
         snap.EncodePictureLatencyUs = nv.EncodePictureLatencyUs;
         snap.BitstreamLockCopyLatencyUs = nv.BitstreamLockCopyLatencyUs;
         snap.SelectedInputFormatName = nv.Capabilities.SelectedInputFormatName;
+        snap.AdapterLuidMatched = (!m_adapterIdentity.IsSoftware && !IsZeroLuid(m_adapterIdentity.AdapterLuid));
         return snap;
+    }
+
+    void SetAdapterIdentityFromDevice(ID3D11Device* device) noexcept
+    {
+        (void)QueryDeviceAdapterIdentity(device, m_adapterIdentity);
     }
 
     bool IsDeviceRemovedOrReset() const noexcept override

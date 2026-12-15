@@ -275,5 +275,92 @@ Assert-Throws {
 } 'ProtectedBlank exceeding 2s post-blank recovery window on 15s profile rejected'
 Write-Host '[PASS] 12. ProtectedBlank trigger/hold forwarding and recovery window validated'
 
-Write-Host '[PASS] Test-M2WindowsHostHarness (12/12)'
+# 13. M3 EXTEND/MIRROR (monitor & WGC HWND) and generic hardware gate forwarding & MIRROR preflight
+$extendMfArgs = (Build-M2HostArguments `
+    -RemoteIp '192.168.18.13' `
+    -PairPort 42421 `
+    -OpPort 42422 `
+    -Transport 'quic-datagram' `
+    -PeerDeviceIdHex $validHex `
+    -JsonSummaryPath 'C:\Temp\m3-ext-mfhw\host-summary.json' `
+    -Mode 'Qualification' `
+    -QualificationProfile '15s' `
+    -EncoderBackend 'mf-hw') -join ' '
+Assert-True ($extendMfArgs.Contains('--pipe \\.\pipe\LumaBridgeFrameIpc_v1')) 'EXTEND mf-hw keeps IPC pipe'
+Assert-True ($extendMfArgs.Contains('--encoder-backend mf-hw')) 'EXTEND mf-hw forwards --encoder-backend mf-hw'
+Assert-True ($extendMfArgs.Contains('--require-hardware-encoder')) 'EXTEND mf-hw uses generic hardware encode gate'
+Assert-True ($extendMfArgs.Contains('--min-hardware-encoded-frames 720')) 'EXTEND mf-hw uses generic hardware min-frames floor'
+Assert-True (-not $extendMfArgs.Contains('--require-nvenc')) 'EXTEND mf-hw omits --require-nvenc'
+Assert-True (-not $extendMfArgs.Contains('--min-nvenc-encoded-frames')) 'EXTEND mf-hw omits --min-nvenc-encoded-frames'
+
+$mirrorMonArgs = (Build-M2HostArguments `
+    -RemoteIp '192.168.18.13' `
+    -PairPort 42421 `
+    -OpPort 42422 `
+    -Transport 'quic-datagram' `
+    -PeerDeviceIdHex $validHex `
+    -JsonSummaryPath 'C:\Temp\m3-mir-mfhw\host-summary.json' `
+    -Mode 'Qualification' `
+    -QualificationProfile '15s' `
+    -SourceMode 'mirror' `
+    -MirrorMonitor 0 `
+    -EncoderBackend 'mf-hw') -join ' '
+Assert-True ($mirrorMonArgs.Contains('--source-mode mirror --mirror-monitor 0')) 'MIRROR monitor forwards mirror flags'
+Assert-True ($mirrorMonArgs.Contains('--encoder-backend mf-hw --require-hardware-encoder')) 'MIRROR mf-hw uses generic hardware gate'
+Assert-True (-not $mirrorMonArgs.Contains('--require-nvenc')) 'MIRROR mf-hw omits --require-nvenc'
+Assert-True (-not $mirrorMonArgs.Contains('--pipe')) 'MIRROR mode omits IddCx --pipe'
+Assert-True (-not $mirrorMonArgs.Contains('--visual-stimulus')) 'MIRROR mode omits IddCx --visual-stimulus'
+
+$mirrorWinArgs = (Build-M2HostArguments `
+    -RemoteIp '192.168.18.13' `
+    -PairPort 42421 `
+    -OpPort 42422 `
+    -Transport 'tcp-tls' `
+    -PeerDeviceIdHex $validHex `
+    -JsonSummaryPath 'C:\Temp\m3-mir-wgc\host-summary.json' `
+    -Mode 'Normal' `
+    -DurationMs 15000 `
+    -SourceMode 'mirror' `
+    -MirrorWindowHwnd '0x001204A0' `
+    -EncoderBackend 'auto') -join ' '
+Assert-True ($mirrorWinArgs.Contains('--source-mode mirror --mirror-window-hwnd 0x001204A0')) 'MIRROR WGC forwards HWND'
+Assert-True ($mirrorWinArgs.Contains('--encoder-backend auto --require-hardware-encoder')) 'MIRROR WGC auto uses generic hardware gate'
+
+Assert-Throws {
+    Build-M2HostArguments -RemoteIp '192.168.18.13' -PairPort 42421 -OpPort 42422 -Transport 'quic-datagram' -PeerDeviceIdHex $validHex -JsonSummaryPath 'C:\Temp\bad.json' -EncoderBackend 'mf-hw' -MinNvencEncodedFrames 100
+} 'MinNvencEncodedFrames rejected with mf-hw backend'
+Assert-Throws {
+    Build-M2HostArguments -RemoteIp '192.168.18.13' -PairPort 42421 -OpPort 42422 -Transport 'quic-datagram' -PeerDeviceIdHex $validHex -JsonSummaryPath 'C:\Temp\bad.json' -SourceMode 'extend' -MirrorWindowHwnd '0x1234'
+} 'MirrorWindowHwnd rejected in extend mode'
+Assert-Throws {
+    Build-M2HostArguments -RemoteIp '192.168.18.13' -PairPort 42421 -OpPort 42422 -Transport 'quic-datagram' -PeerDeviceIdHex $validHex -JsonSummaryPath 'C:\Temp\bad.json' -SourceMode 'mirror' -MirrorWindowHwnd 'not-hex'
+} 'Malformed MirrorWindowHwnd rejected'
+Write-Host '[PASS] 13. M3 EXTEND/MIRROR (monitor & WGC HWND) and generic hardware gate harness forwarding validated'
+
+# 14. MIRROR preflight marks driver and IPC pipe NotApplicable(MirrorMode) without claiming ipc_pipe_ready=true
+$mirrorPreflightDir = Join-Path $env:TEMP ('lb-m3-mirror-preflight-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$fakeHostDir = Join-Path $mirrorPreflightDir 'bin'
+New-Item -Path $fakeHostDir -ItemType Directory -Force | Out-Null
+$fakeHostExe = Join-Path $fakeHostDir 'lumabridge-host-ffi-poc.exe'
+$fakeFfiDll = Join-Path $fakeHostDir 'lumabridge_ffi.dll'
+Set-Content -LiteralPath $fakeHostExe -Value 'stub' -Encoding ASCII
+Set-Content -LiteralPath $fakeFfiDll -Value 'stub' -Encoding ASCII
+try {
+    $null = & $harnessPath -PreflightOnly -RemoteIp '192.168.18.13' -PairPort 42421 -SourceMode 'mirror' -EncoderBackend 'mf-hw' -HostExe $fakeHostExe -ReportDir $mirrorPreflightDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "MIRROR PreflightOnly failed with exit code $LASTEXITCODE"
+    }
+    $pfJson = Get-Content -LiteralPath (Join-Path $mirrorPreflightDir 'host-preflight.json') -Raw | ConvertFrom-Json
+    Assert-True ($pfJson.driver_status -eq 'NotApplicable(MirrorMode)') 'MIRROR preflight records driver_status=NotApplicable(MirrorMode)'
+    Assert-True ($pfJson.ipc_pipe_status -eq 'NotApplicable(MirrorMode)') 'MIRROR preflight records ipc_pipe_status=NotApplicable(MirrorMode)'
+    Assert-True ($null -eq $pfJson.ipc_pipe_ready) 'MIRROR preflight does not claim ipc_pipe_ready=true'
+}
+finally {
+    if (Test-Path -LiteralPath $mirrorPreflightDir) {
+        Remove-Item -LiteralPath $mirrorPreflightDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+Write-Host '[PASS] 14. MIRROR preflight reports NotApplicable(MirrorMode) cleanly'
+
+Write-Host '[PASS] Test-M2WindowsHostHarness (14/14)'
 exit 0

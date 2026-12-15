@@ -27,7 +27,12 @@ cl /nologo /std:c++17 /W4 /WX /EHsc /O2 /Zi /MD /DNDEBUG /DUNICODE /D_UNICODE /I
 - `--transport <gpu|cpu|auto>`: selecao de transporte IPC (`auto` negocia `1.1 GpuSharedNtHandle` com fallback `1.0`, `gpu` exige GPU, `cpu` forca `CpuStagingPipe`)
 - `--require-gpu-shared`: falha se o pipe nao negociar `GpuSharedNtHandle`, se ocorrer fallback CPU, ou se houver leitura CPU de pixels em operacao normal
 - `--nvenc`: habilita codificacao NVENC H.264 na GPU sobre as texturas recebidas
-- `--require-nvenc`: exige `NvencFramesEncoded > 0` e bitstream valido para `ExitCode=0`
+- `--require-nvenc`: exige `NvencFramesEncoded > 0` e bitstream valido especificamente do NVENC para `ExitCode=0` (incompativel com `--encoder-backend mf-hw` e `--codec hevc`)
+- `--require-hardware-encoder`: exige saida valida de codificador por hardware (`NVENC` ou `MF HW MFT` verificado por `MFT_ENUM_HARDWARE_URL_Attribute` + `D3D11_AWARE`), rejeitando fallback de software e adaptadores software
+- `--encoder-backend <auto|nvenc|mf-hw>`: seleciona backend multi-GPU (`auto` prioriza NVENC em H.264 NVIDIA e MF HW MFT em GPUs nao-NVIDIA/HEVC; `mf-hw` seleciona Media Foundation Hardware MFT)
+- `--codec <h264|hevc>`: seleciona codec de video (`h264` padrao; `hevc` somente com opt-in explicito)
+- `--source-mode <extend|mirror>`: seleciona extensao virtual via `LumaBridgeIddDriver` (`extend`) ou espelhamento sem driver (`mirror` via DXGI Desktop Duplication / Windows Graphics Capture)
+- `--mirror-monitor <indice>` / `--mirror-window-hwnd <hex>`: seleciona monitor fisico ou janela isolada WGC em `--source-mode mirror`
 - `--nvenc-bitrate-bps <bps>`: bitrate CBR do codificador NVENC (padrao: `15000000`)
 - `--nvenc-gop <frames>`: intervalo de GOP / IDR em frames (padrao: `120`)
 - `--nvenc-force-idr-every <N>`: solicita keyframe IDR explicitamente a cada `N` frames codificados
@@ -46,6 +51,9 @@ cl /nologo /std:c++17 /W4 /WX /EHsc /O2 /Zi /MD /DNDEBUG /DUNICODE /D_UNICODE /I
 - `--min-nvenc-encoded-frames <n>`: quantidade minima absoluta de quadros codificados pelo NVENC quando `--require-nvenc`
 - `--min-nvenc-encode-ratio <0..1>`: razao minima `NvencFramesEncoded / FramesValid` exigida quando `--require-nvenc`
 - `--max-nvenc-drop-ratio <0..1>`: teto maximo para `(NvencDroppedFrames + EncodedQueueDrops) / NvencFramesSubmitted` quando `--require-nvenc`
+- `--min-hardware-encoded-frames <n>`: quantidade minima absoluta de quadros codificados por hardware quando `--require-hardware-encoder`
+- `--min-hardware-encode-ratio <0..1>`: razao minima `FramesEncoded / FramesValid` exigida quando `--require-hardware-encoder`
+- `--max-hardware-drop-ratio <0..1>`: teto maximo para `(DroppedFrames + EncodedQueueDrops) / FramesSubmitted` quando `--require-hardware-encoder`
 - `--json-summary <caminho>`: grava resumo JSON nao visual com metricas de GPU pool, breakdown de sub-etapas NVENC (`FormatPrepare`, `EncodePicture`, `BitstreamLockCopy`, `EncodedQueueWait`), cobertura temporal (`TemporalTelemetry`), validacao de relogio e duracao (`QpcClockValid`, `DurationCountsConnected`, `RequestedDurationUs`, `TotalConnectedDurationUs`, `ActiveStreamingDurationUs`, `LiveStreamingDurationUs`, `DurationTargetReached`, `SafetyExecutionTimeoutHit`, `DurationOk`), metodologia explicita de percentis (`PercentilesAvailable`, `PercentilesAreEstimated`, `PercentileMethod` = `NotAvailable` | `ExactPopulation` | `ReservoirSampledEstimate_AlgorithmR`, amostragem uniforme Algorithm R com `StoredSampleCount = 65536` e `SamplesTruncated = true` acima de `65.536` mantendo `MinUs`/`AvgUs`/`MaxUs` exatos sobre todos os `SampleCount`, e `P50Us`/`P95Us`/`P99Us = null` quando `PercentilesAvailable = false`), `ResourceUsage` (CPU, RAM, `HandleCount`, VRAM dedicada com `NOT_MEASURED` quando indisponivel), decoder H.264 (com `MftDecodeLatencyUs` consolidado exclusivamente no encerramento via `Finish()`, sem ordenacao redundante por pacote, e subobjeto `H264DecodeValidation.Worker` cobrindo fila limitada de 256 pacotes, espera monotônica limitada, zero descarte silencioso, ciclo COM/MF na thread dona e os 9 contadores `PacketsEnqueued`, `PacketsDequeued`, `PacketsProcessed`, `PacketsRejected`, `QueuePeakDepth`, `QueuePendingAtShutdown`, `QueueFullWaitCount`, `QueueWaitTimeoutCount` e `WorkerFailureCount`), `GateEvaluation` e `VisualStimulus` (incluindo `LastHResult`, `TerminalFailure` e `StopRequested`)
 - `--quiet`: omite log por frame no stdout
 
