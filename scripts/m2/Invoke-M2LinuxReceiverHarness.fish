@@ -361,9 +361,11 @@ function __lb_on_exit --on-event fish_exit
 end
 
 function __lb_on_sig --on-signal INT --on-signal TERM --on-signal HUP --on-signal QUIT
-    set -g __lb_sig_aborted 130
+    set -g __lb_sig_aborted 143
     __lb_cleanup_fw
-    exit 130
+    functions -e __lb_on_sig
+    command kill -TERM $fish_pid
+    exit 143
 end
 
 # Query pre-existing rules so we never remove rules owned by prior admin setup.

@@ -1168,8 +1168,15 @@ mod tests {
         );
     }
 
+    pub(crate) fn lock_global_resource_counters_for_test() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn ffi_roundtrip_borrowed_and_native_owned_buffers() {
+        let _counter_guard = lock_global_resource_counters_for_test();
         let ctx = Box::new(TestCtx {
             packets: AtomicUsize::new(0),
             rust_buffers_freed: AtomicUsize::new(0),
@@ -1269,6 +1276,7 @@ mod tests {
     #[cfg(feature = "poc-fault-injection")]
     #[test]
     fn ffi_panic_boundary_and_worker_panic_are_contained() {
+        let _counter_guard = lock_global_resource_counters_for_test();
         let cfg = LbCoreConfig {
             abi: LbAbiHeader::new::<LbCoreConfig>(),
             queue_capacity: 4,
@@ -1427,6 +1435,7 @@ mod tests {
     #[cfg(feature = "poc-fault-injection")]
     #[test]
     fn transactional_ownership_pre_and_post_commit_panics_never_double_free() {
+        let _counter_guard = lock_global_resource_counters_for_test();
         run_transactional_panic_case(3, false);
         run_transactional_panic_case(4, true);
     }
@@ -1439,6 +1448,7 @@ mod tests {
             abi: LbAbiHeader,
             sentinel_tail: u64,
         }
+        let _counter_guard = lock_global_resource_counters_for_test();
 
         let small_hdr = LbAbiHeader {
             abi_major: LB_FFI_ABI_MAJOR,
@@ -1526,6 +1536,7 @@ mod tests {
     #[test]
     #[allow(clippy::cast_ptr_alignment)]
     fn abi_rejects_misaligned_pointers() {
+        let _counter_guard = lock_global_resource_counters_for_test();
         let valid_cfg = LbCoreConfig {
             abi: LbAbiHeader::new::<LbCoreConfig>(),
             queue_capacity: 4,
