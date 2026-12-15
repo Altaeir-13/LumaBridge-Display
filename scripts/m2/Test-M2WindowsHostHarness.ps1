@@ -275,5 +275,60 @@ Assert-Throws {
 } 'ProtectedBlank exceeding 2s post-blank recovery window on 15s profile rejected'
 Write-Host '[PASS] 12. ProtectedBlank trigger/hold forwarding and recovery window validated'
 
-Write-Host '[PASS] Test-M2WindowsHostHarness (12/12)'
+# 13. M3 EXTEND + MF-HW and MIRROR (monitor/WGC window) argument forwarding & HWND validation
+$extendMfArgs = (Build-M2HostArguments `
+    -RemoteIp '192.168.18.13' `
+    -PairPort 42421 `
+    -OpPort 42422 `
+    -Transport 'quic-datagram' `
+    -PeerDeviceIdHex $validHex `
+    -JsonSummaryPath 'C:\Temp\m3-ext-mfhw\host-summary.json' `
+    -Mode 'Qualification' `
+    -QualificationProfile '15s' `
+    -EncoderBackend 'mf-hw') -join ' '
+Assert-True ($extendMfArgs.Contains('--pipe \\.\pipe\LumaBridgeFrameIpc_v1')) 'EXTEND mf-hw keeps IPC pipe'
+Assert-True ($extendMfArgs.Contains('--encoder-backend mf-hw')) 'EXTEND mf-hw forwards --encoder-backend mf-hw'
+Assert-True ($extendMfArgs.Contains('--require-nvenc')) 'EXTEND mf-hw keeps hardware encode gate'
+
+$mirrorMonArgs = (Build-M2HostArguments `
+    -RemoteIp '192.168.18.13' `
+    -PairPort 42421 `
+    -OpPort 42422 `
+    -Transport 'quic-datagram' `
+    -PeerDeviceIdHex $validHex `
+    -JsonSummaryPath 'C:\Temp\m3-mir-mfhw\host-summary.json' `
+    -Mode 'Qualification' `
+    -QualificationProfile '15s' `
+    -SourceMode 'mirror' `
+    -MirrorMonitor 0 `
+    -EncoderBackend 'mf-hw') -join ' '
+Assert-True ($mirrorMonArgs.Contains('--source-mode mirror --mirror-monitor 0')) 'MIRROR monitor forwards mirror flags'
+Assert-True ($mirrorMonArgs.Contains('--encoder-backend mf-hw')) 'MIRROR mf-hw forwards backend'
+Assert-True (-not $mirrorMonArgs.Contains('--pipe')) 'MIRROR mode omits IddCx --pipe'
+Assert-True (-not $mirrorMonArgs.Contains('--visual-stimulus')) 'MIRROR mode omits IddCx --visual-stimulus'
+
+$mirrorWinArgs = (Build-M2HostArguments `
+    -RemoteIp '192.168.18.13' `
+    -PairPort 42421 `
+    -OpPort 42422 `
+    -Transport 'tcp-tls' `
+    -PeerDeviceIdHex $validHex `
+    -JsonSummaryPath 'C:\Temp\m3-mir-wgc\host-summary.json' `
+    -Mode 'Normal' `
+    -DurationMs 15000 `
+    -SourceMode 'mirror' `
+    -MirrorWindowHwnd '0x001204A0' `
+    -EncoderBackend 'auto') -join ' '
+Assert-True ($mirrorWinArgs.Contains('--source-mode mirror --mirror-window-hwnd 0x001204A0')) 'MIRROR WGC forwards HWND'
+Assert-True ($mirrorWinArgs.Contains('--encoder-backend auto')) 'MIRROR WGC forwards auto backend'
+
+Assert-Throws {
+    Build-M2HostArguments -RemoteIp '192.168.18.13' -PairPort 42421 -OpPort 42422 -Transport 'quic-datagram' -PeerDeviceIdHex $validHex -JsonSummaryPath 'C:\Temp\bad.json' -SourceMode 'extend' -MirrorWindowHwnd '0x1234'
+} 'MirrorWindowHwnd rejected in extend mode'
+Assert-Throws {
+    Build-M2HostArguments -RemoteIp '192.168.18.13' -PairPort 42421 -OpPort 42422 -Transport 'quic-datagram' -PeerDeviceIdHex $validHex -JsonSummaryPath 'C:\Temp\bad.json' -SourceMode 'mirror' -MirrorWindowHwnd 'not-hex'
+} 'Malformed MirrorWindowHwnd rejected'
+Write-Host '[PASS] 13. M3 EXTEND/MIRROR (monitor & WGC HWND) and MF-HW/auto harness forwarding validated'
+
+Write-Host '[PASS] Test-M2WindowsHostHarness (13/13)'
 exit 0

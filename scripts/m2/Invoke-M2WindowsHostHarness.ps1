@@ -118,6 +118,30 @@ param(
 
     [Parameter(ParameterSetName = 'Run')]
     [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateSet('extend', 'mirror')]
+    [string]$SourceMode = 'extend',
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateRange(0, 16)]
+    [int]$MirrorMonitor = 0,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [string]$MirrorWindowHwnd = '',
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateSet('nvenc', 'mf-hw', 'auto')]
+    [string]$EncoderBackend = 'nvenc',
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
+    [ValidateSet('h264', 'hevc')]
+    [string]$Codec = 'h264',
+
+    [Parameter(ParameterSetName = 'Run')]
+    [Parameter(ParameterSetName = 'Preflight')]
     [string]$ArtifactManifestPath = '',
 
     [Parameter(ParameterSetName = 'Run')]
@@ -415,8 +439,25 @@ function Build-M2HostArguments {
         [string]$StimulusDisplay = '',
         [string]$CorrelationId = '',
         [int]$ProtectedBlankAtMs = 0,
-        [int]$ProtectedBlankHoldMs = 1500
+        [int]$ProtectedBlankHoldMs = 1500,
+        [ValidateSet('extend', 'mirror')][string]$SourceMode = 'extend',
+        [int]$MirrorMonitor = 0,
+        [string]$MirrorWindowHwnd = '',
+        [ValidateSet('nvenc', 'mf-hw', 'auto')][string]$EncoderBackend = 'nvenc',
+        [ValidateSet('h264', 'hevc')][string]$Codec = 'h264'
     )
+    $trimmedHwnd = if ($null -eq $MirrorWindowHwnd) { '' } else { $MirrorWindowHwnd.Trim() }
+    if (-not [string]::IsNullOrWhiteSpace($trimmedHwnd)) {
+        if ($SourceMode -ne 'mirror') {
+            throw 'MirrorWindowHwnd requires -SourceMode mirror.'
+        }
+        if ($trimmedHwnd -notmatch '^0[xX][0-9a-fA-F]{1,16}$') {
+            throw ("Invalid MirrorWindowHwnd '{0}': expected hex HWND (e.g. 0x001204A0)." -f $MirrorWindowHwnd)
+        }
+    }
+    if ($MirrorMonitor -lt 0 -or $MirrorMonitor -gt 16) {
+        throw ("MirrorMonitor ({0}) must be in 0..16." -f $MirrorMonitor)
+    }
     $validatedIp = Assert-M2Ipv4Address -IpText $RemoteIp
     $ports = Resolve-M2HostPorts -PairPort $PairPort -OpPort $OpPort
     $pinnedHex = Assert-M2PeerDeviceId -Value $PeerDeviceIdHex
@@ -444,17 +485,49 @@ function Build-M2HostArguments {
         -ProtectedBlankHoldMs $ProtectedBlankHoldMs
 
     $argsOut = New-Object System.Collections.Generic.List[string]
-    foreach ($tok in @(
-        '--pipe', $PipePath,
-        '--transport', 'gpu',
-        '--require-gpu-shared',
-        '--nvenc',
-        '--require-nvenc',
-        '--nvenc-bitrate-bps', [string]$NvencBitrateBps,
-        '--duration-ms', [string]$profile.DurationMs,
-        '--duration-counts-connected'
-    )) {
-        $argsOut.Add($tok)
+    if ($SourceMode -eq 'mirror') {
+        $argsOut.Add('--source-mode')
+        $argsOut.Add('mirror')
+        if (-not [string]::IsNullOrWhiteSpace($trimmedHwnd)) {
+            $argsOut.Add('--mirror-window-hwnd')
+            $argsOut.Add($trimmedHwnd)
+        }
+        else {
+            $argsOut.Add('--mirror-monitor')
+            $argsOut.Add([string]$MirrorMonitor)
+        }
+        foreach ($tok in @(
+            '--nvenc',
+            '--require-nvenc',
+            '--nvenc-bitrate-bps', [string]$NvencBitrateBps,
+            '--duration-ms', [string]$profile.DurationMs,
+            '--duration-counts-connected'
+        )) {
+            $argsOut.Add($tok)
+        }
+    }
+    else {
+        foreach ($tok in @(
+            '--pipe', $PipePath,
+            '--transport', 'gpu',
+            '--require-gpu-shared',
+            '--nvenc',
+            '--require-nvenc',
+            '--nvenc-bitrate-bps', [string]$NvencBitrateBps,
+            '--duration-ms', [string]$profile.DurationMs,
+            '--duration-counts-connected'
+        )) {
+            $argsOut.Add($tok)
+        }
+    }
+
+    if ($EncoderBackend -ne 'nvenc') {
+        $argsOut.Add('--encoder-backend')
+        $argsOut.Add($EncoderBackend)
+    }
+    if ($Codec -ne 'h264') {
+        $argsOut.Add('--codec')
+        $argsOut.Add($Codec)
     }
 
     if (-not [string]::IsNullOrWhiteSpace($CorrelationId)) {
@@ -462,7 +535,7 @@ function Build-M2HostArguments {
         $argsOut.Add($CorrelationId)
     }
 
-    if ($profile.UseVisualStimulus) {
+    if ($SourceMode -eq 'extend' -and $profile.UseVisualStimulus) {
         $argsOut.Add('--visual-stimulus')
         $argsOut.Add('--require-virtual-stimulus')
         $argsOut.Add('--stimulus-backend')
@@ -655,9 +728,12 @@ if ($MyInvocation.InvocationName -ne '.') {
         min_nvenc_encoded_frames = $execProfile.MinNvencEncodedFrames
         nvenc_bitrate_bps        = $NvencBitrateBps
         json_summary_path        = $jsonSummaryPath
-        driver_status            = if ($pnp) { [string]$pnp.Status } else { 'Missing' }
-        driver_problem           = if ($pnp) { [string]$pnp.Problem } else { 'Missing' }
-        ipc_pipe_ready           = [bool]$pipeReady
+        driver_status            = if ($SourceMode -eq 'mirror') { 'Skipped(MirrorMode)' } elseif ($pnp) { [string]$pnp.Status } else { 'Missing' }
+        driver_problem           = if ($SourceMode -eq 'mirror') { 'Skipped(MirrorMode)' } elseif ($pnp) { [string]$pnp.Problem } else { 'Missing' }
+        ipc_pipe_ready           = if ($SourceMode -eq 'mirror') { $true } else { [bool]$pipeReady }
+        source_mode              = $SourceMode
+        encoder_backend          = $EncoderBackend
+        codec                    = $Codec
         local_iface              = if ($route) { [string]$route.InterfaceAlias } else { '' }
         local_ip                 = if ($route) { [string]$route.IPAddress } else { '' }
         arp_state                = if ($neigh) { [string]$neigh.State } else { 'Unresolved' }
@@ -681,7 +757,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $preflight.driver_status, $preflight.driver_problem, $preflight.ipc_pipe_ready, $preflight.arp_state, $preflight.w32time_status, $preflight.artifact_hashes_verified)
     Write-Host ("[M2-HOST-HARNESS] ReportDir={0}" -f $ReportDir)
 
-    if ($preflight.driver_status -ne 'OK' -or -not $preflight.ipc_pipe_ready) {
+    if ($SourceMode -eq 'extend' -and ($preflight.driver_status -ne 'OK' -or -not $preflight.ipc_pipe_ready)) {
         throw 'Virtual display driver ROOT\DISPLAY\0000 or IPC pipe is not ready.'
     }
 
@@ -716,6 +792,11 @@ if ($MyInvocation.InvocationName -ne '.') {
         -StimulusDisplay $StimulusDisplay `
         -ProtectedBlankAtMs $ProtectedBlankAtMs `
         -ProtectedBlankHoldMs $ProtectedBlankHoldMs `
+        -SourceMode $SourceMode `
+        -MirrorMonitor $MirrorMonitor `
+        -MirrorWindowHwnd $MirrorWindowHwnd `
+        -EncoderBackend $EncoderBackend `
+        -Codec $Codec `
         -CorrelationId $resolvedCorrId
 
     $prevDiagEnv = $env:LUMABRIDGE_DIAG_LOG_PATH

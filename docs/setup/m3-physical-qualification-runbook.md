@@ -55,3 +55,29 @@ Stage from clean `origin/dev` (external to Git under `D:\Coding\LumaBridge-M3\ar
 7. **Prolonged Stability Qualification (`>= 15–30 min`):**
    - **Important:** The 600-frame (`~2.4–10 s`) encoder soak is a micro-benchmark, **NOT** prolonged stability qualification.
    - Run `>= 15–30 min` continuous `1080p60` sessions on Windows-to-Windows and Windows-to-Android while sampling process `WorkingSet64`, `HandleCount`, VRAM, FPS, stage p50/p95/p99 latencies, and drop counts. Confirm bounded memory/handles and clean teardown.
+
+---
+
+## 4. Exact Command Matrix: `Windows 11 → Arch Linux Intel` & Third-Party AMD PC
+
+### A. Arch Linux Intel Receiver (`Invoke-M2LinuxReceiverHarness.fish`)
+Run on the preserved Arch Linux notebook (set `--fw-timeout 2400` for 15–30 min prolonged stability runs):
+```fish
+fish scripts/m2/Invoke-M2LinuxReceiverHarness.fish --peer-ip <WIN_IP> --pair-port 42421 --transport quic-datagram --fw-timeout 2400
+```
+
+### B. Windows 11 Host (`Invoke-M2WindowsHostHarness.ps1`)
+| Scenario | Flags over `Invoke-M2WindowsHostHarness.ps1` |
+|---|---|
+| `EXTEND + NVENC` (Wi-Fi / Ethernet) | `-Mode Qualification -QualificationProfile 15s -Transport quic-datagram` |
+| `EXTEND + MF HW MFT` | `-Mode Qualification -QualificationProfile 15s -EncoderBackend mf-hw` |
+| `MIRROR (Monitor) + NVENC` | `-Mode Qualification -QualificationProfile 15s -SourceMode mirror -MirrorMonitor 0` |
+| `MIRROR (Monitor) + MF HW MFT` | `-Mode Qualification -QualificationProfile 15s -SourceMode mirror -MirrorMonitor 0 -EncoderBackend mf-hw` |
+| `MIRROR (Isolated WGC Window)` | `-Mode Normal -DurationMs 15000 -SourceMode mirror -MirrorWindowHwnd <0xHWND> -EncoderBackend auto` |
+| `ProtectedBlank + IDR Recovery` | Add `-ProtectedBlankAtMs 5000 -ProtectedBlankHoldMs 1500` |
+| `Prolonged Stability (15–30 min)` | `-Mode Qualification -QualificationProfile Custom -DurationMs 1800000` (with Linux `--fw-timeout 2400`) |
+
+### C. Non-Destructive Third-Party AMD PC Procedure (Pending Authorization)
+1. **Hardware/Driver Inventory (no driver installation):** `Get-CimInstance Win32_VideoController | Select-Object Name, PNPDeviceID, DriverVersion`
+2. **MF HW MFT Verification:** `MultiGpuEncoderTests.exe --run-gpu-tests --soak-frames 600` (confirm `vendor=0x1002`, `HardwareEncoded=1`, `SoftwareFallbackUsed=0`).
+3. **Driverless Two-Device `MIRROR` + Windows Receiver:** run `Invoke-M2WindowsHostHarness.ps1 -SourceMode mirror -EncoderBackend mf-hw` and `lumabridge-windows-receiver.exe --windowed` without installing `LumaBridgeIddDriver`.
