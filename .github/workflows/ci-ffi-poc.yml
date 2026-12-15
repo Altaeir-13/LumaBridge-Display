@@ -187,8 +187,8 @@ jobs:
             echo "## Linux Rust + Android ARM64 & UniFFI PoC Summary"
             echo ""
             echo "- Rust fmt/clippy/test (default, poc-fault-injection, uniffi, --locked across core, ffi, lumabridge-protocol, lumabridge-security, and lumabridge-transport + golden/malformed/fuzz-regression, RFC 8032/9382/TLS 1.3, and QUIC/TCP E2E/impairment suites) + cbindgen drift + cargo-deny (--locked across main and both fuzz workspaces): PASSED"
-            echo "- Android ARM64 (NDK $NDK_VERSION) lumabridge-protocol + lumabridge-security + lumabridge-transport rlibs + ELF64 AArch64 DYN (liblumabridge_ffi.so) & UniFFI Kotlin source generation: PASSED"
-            echo "- Scope note: CI validates ARM64 crate compilation, .so ELF symbols, and UniFFI Kotlin source generation (Android FFI wiring, Gradle/JNA Kotlin bytecode compilation, and Android device/emulator runtime remain outside M1.4 CI)."
+            echo "- Android ARM64 lumabridge-protocol + lumabridge-security + lumabridge-transport rlibs + ELF64 AArch64 DYN (liblumabridge_ffi.so), UniFFI Kotlin source generation, :app:testDebugUnitTest & :app:assembleDebug APK packaging: PASSED"
+            echo "- Scope note: CI validates ARM64 crate compilation, .so ELF symbols, UniFFI Kotlin bindings, Gradle/JNA JVM unit tests, and app-debug.apk packaging; physical Android device runtime remains pending."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Android ELF metadata artifact
