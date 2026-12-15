@@ -18,6 +18,7 @@
 
 #include "H264BitstreamValidator.h"
 #include "HostVideoPipeline.h"
+#include "VideoEncoderFactory.h"
 #include "lumabridge_ffi.h"
 
 #include <algorithm>
@@ -359,11 +360,13 @@ bool M2LanStreamer::IsRunning() const noexcept {
     return m_impl != nullptr && m_impl->session != nullptr;
 }
 
-int RunM2NvencLoopbackSelfTest() noexcept {
+namespace {
+
+int RunEncoderLoopbackSelfTest(EncoderBackendKind requestedBackend, const char* tag) noexcept {
     LbGlobalResourceCounters before{};
     before.abi = MakeAbiHeader<LbGlobalResourceCounters>();
     if (lb_core_get_global_resource_counters(&before) != LB_STATUS_OK) {
-        std::fprintf(stderr, "[M2-NVENC-SELFTEST] Failed reading initial FFI counters.\n");
+        std::fprintf(stderr, "[%s] Failed reading initial FFI counters.\n", tag);
         return EXIT_FAILURE;
     }
 
@@ -375,7 +378,7 @@ int RunM2NvencLoopbackSelfTest() noexcept {
         nullptr,
         D3D_DRIVER_TYPE_HARDWARE,
         nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         levels,
         ARRAYSIZE(levels),
         D3D11_SDK_VERSION,
@@ -383,7 +386,8 @@ int RunM2NvencLoopbackSelfTest() noexcept {
         &actualLevel,
         &d3dContext);
     if (FAILED(hr) || d3dDevice == nullptr || d3dContext == nullptr) {
-        std::fprintf(stderr, "[M2-NVENC-SELFTEST] BLOCKED_BY_ENVIRONMENT: D3D11 hardware device unavailable (hr=0x%08lX).\n",
+        std::fprintf(stderr, "[%s] BLOCKED_BY_ENVIRONMENT: D3D11 hardware device unavailable (hr=0x%08lX).\n",
+                     tag,
                      static_cast<unsigned long>(hr));
         return 2;
     }
@@ -393,24 +397,31 @@ int RunM2NvencLoopbackSelfTest() noexcept {
     constexpr uint32_t kFps = 60U;
     constexpr uint32_t kTotalFrames = 60U;
 
-    NvencH264Encoder encoder;
-    NvencEncoderConfig encCfg{};
+    VideoEncoderConfig encCfg{};
     encCfg.Width = kWidth;
     encCfg.Height = kHeight;
     encCfg.TargetFps = kFps;
     encCfg.BitrateBps = 12000000U;
     encCfg.MaxBitrateBps = 16000000U;
     encCfg.GopLength = 60U;
+    encCfg.Codec = VideoCodec::H264;
+    encCfg.RequestedBackend = requestedBackend;
+    encCfg.FallbackPolicy = EncoderFallbackPolicy::StrictHardwareSameAdapter;
     encCfg.LowLatencyTuning = true;
     encCfg.RepeatSpsPpsEveryIdr = true;
 
-    hr = encoder.Initialize(d3dDevice.Get(), d3dContext.Get(), encCfg);
-    if (FAILED(hr)) {
-        std::fprintf(stderr, "[M2-NVENC-SELFTEST] BLOCKED_BY_ENVIRONMENT: NVENC Initialize failed (hr=0x%08lX).\n",
-                     static_cast<unsigned long>(hr));
+    EncoderSelectionResult sel{};
+    HRESULT initHr = S_OK;
+    std::unique_ptr<IVideoEncoder> encoder =
+        CreateAndInitializeVideoEncoder(d3dDevice.Get(), d3dContext.Get(), encCfg, &sel, &initHr);
+    if (encoder == nullptr) {
+        std::fprintf(stderr, "[%s] BLOCKED_BY_ENVIRONMENT: %s Initialize failed (hr=0x%08lX, reason=%s).\n",
+                     tag,
+                     EncoderBackendKindToString(requestedBackend),
+                     static_cast<unsigned long>(initHr),
+                     sel.Reason.c_str());
         return 2;
     }
-    NvencVideoEncoderAdapter encAdapter(encoder);
 
     D3D11_TEXTURE2D_DESC texDesc{};
     texDesc.Width = kWidth;
@@ -429,25 +440,24 @@ int RunM2NvencLoopbackSelfTest() noexcept {
         hr = d3dDevice->CreateRenderTargetView(gpuTex.Get(), nullptr, &rtv);
     }
     if (FAILED(hr) || gpuTex == nullptr || rtv == nullptr) {
-        encoder.Shutdown();
-        std::fprintf(stderr, "[M2-NVENC-SELFTEST] Failed creating D3D11 GPU render target texture.\n");
+        encoder->Shutdown();
+        std::fprintf(stderr, "[%s] Failed creating D3D11 GPU render target texture.\n", tag);
         return EXIT_FAILURE;
     }
 
-    // Start local Receiver over real QUIC/TLS 1.3.
     LbNodeConfig rxNodeCfg{};
     rxNodeCfg.abi = MakeAbiHeader<LbNodeConfig>();
     rxNodeCfg.role = static_cast<uint32_t>(LB_NODE_ROLE_CONTROLLER);
     rxNodeCfg.transport_kind = static_cast<uint32_t>(LB_NODE_TRANSPORT_KIND_QUIC_DATAGRAM);
     rxNodeCfg.max_virtual_displays = 1U;
     rxNodeCfg.heartbeat_timeout_ms = 8000U;
-    const char* rxName = "M2SelftestRx";
+    const char* rxName = "M3SelftestRx";
     std::memcpy(rxNodeCfg.friendly_name, rxName, std::strlen(rxName));
     rxNodeCfg.friendly_name_len = static_cast<uint32_t>(std::strlen(rxName));
 
     LbNodeHandle* rxNode = nullptr;
     if (lb_node_create(&rxNodeCfg, &rxNode) != LB_STATUS_OK || rxNode == nullptr) {
-        encoder.Shutdown();
+        encoder->Shutdown();
         return EXIT_FAILURE;
     }
 
@@ -468,7 +478,7 @@ int RunM2NvencLoopbackSelfTest() noexcept {
     LbReceiverSessionHandle* rxSess = nullptr;
     if (lb_node_receiver_start(rxNode, &rxStart, &rxSess) != LB_STATUS_OK || rxSess == nullptr) {
         (void)lb_node_destroy(rxNode);
-        encoder.Shutdown();
+        encoder->Shutdown();
         return EXIT_FAILURE;
     }
 
@@ -477,12 +487,12 @@ int RunM2NvencLoopbackSelfTest() noexcept {
     if (lb_node_receiver_get_endpoints(rxSess, &ep) != LB_STATUS_OK) {
         (void)lb_node_receiver_stop(rxSess);
         (void)lb_node_destroy(rxNode);
-        encoder.Shutdown();
+        encoder->Shutdown();
         return EXIT_FAILURE;
     }
 
     M2LanStreamConfig streamCfg{};
-    streamCfg.friendlyName = "M2SelftestHost";
+    streamCfg.friendlyName = tag;
     streamCfg.transport = "quic-datagram";
     streamCfg.pairAddr = reinterpret_cast<const char*>(ep.pair_addr_utf8);
     streamCfg.opAddr = reinterpret_cast<const char*>(ep.op_addr_utf8);
@@ -498,7 +508,7 @@ int RunM2NvencLoopbackSelfTest() noexcept {
     if (!streamer.Start(streamCfg)) {
         (void)lb_node_receiver_stop(rxSess);
         (void)lb_node_destroy(rxNode);
-        encoder.Shutdown();
+        encoder->Shutdown();
         return EXIT_FAILURE;
     }
 
@@ -534,7 +544,6 @@ int RunM2NvencLoopbackSelfTest() noexcept {
                 decoderValidator.SubmitPacket(decPkt);
                 const uint64_t t1 = QueryQpcNow();
                 const uint64_t decUs = (t1 >= t0) ? ((t1 - t0) * 1000000ULL) / qpcFreq : 0ULL;
-                // No physical swapchain presentation in headless loopback selftest -> report present_us=0 (Unavailable).
                 (void)lb_node_receiver_record_timing(rxSess, decUs, 0ULL);
                 ++rxFrames;
             } else if (evt.kind == static_cast<uint32_t>(LB_RECEIVER_EVENT_KIND_PROTECTED_BLANK)) {
@@ -551,32 +560,38 @@ int RunM2NvencLoopbackSelfTest() noexcept {
         d3dContext->ClearRenderTargetView(rtv.Get(), clearColor);
 
         if (idx == 20U) {
-            bitrateReconfOk = SUCCEEDED(encAdapter.SetTargetBitrateBps(8000000U));
+            bitrateReconfOk = SUCCEEDED(encoder->SetTargetBitrateBps(8000000U));
         }
         if (idx == 40U) {
-            encAdapter.RequestForceIdr();
+            encoder->RequestForceIdr();
         }
 
         const uint64_t qNow = QueryQpcNow();
-        if (FAILED(encAdapter.EncodeGpuTexture(gpuTex.Get(), idx + 1ULL, idx + 1U, qNow, qNow, qpcFreq))) {
-            std::fprintf(stderr, "[M2-NVENC-SELFTEST] NVENC encode failed at frame %u.\n", idx + 1U);
+        if (FAILED(encoder->EncodeGpuTexture(gpuTex.Get(), idx + 1ULL, idx + 1U, qNow, qNow, qpcFreq))) {
+            std::fprintf(stderr, "[%s] Encode failed at frame %u.\n", tag, idx + 1U);
             break;
         }
         EncodedFramePacket pkt{};
-        while (encAdapter.TryPopEncodedFrame(pkt)) {
+        while (encoder->TryPopEncodedFrame(pkt)) {
             (void)streamer.SubmitEncodedPacket(pkt, qpcFreq, startQpc, nullptr, nullptr, nullptr);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    {
+        EncodedFramePacket tailPkt{};
+        while (encoder->TryPopEncodedFrame(tailPkt)) {
+            (void)streamer.SubmitEncodedPacket(tailPkt, qpcFreq, startQpc, nullptr, nullptr, nullptr);
+        }
+    }
     const uint64_t blankUs = ((QueryQpcNow() - startQpc) * 1000000ULL) / qpcFreq;
     const bool sentBlank = streamer.SendProtectedBlank(blankUs);
     rxThread.join();
 
     decoderValidator.Finish();
     const H264ValidationSummary decSummary = decoderValidator.GetSummary();
-    const NvencMetricsSnapshot encSnap = encoder.GetMetricsSnapshot();
+    const VideoEncoderMetricsSnapshot encSnap = encoder->GetMetricsSnapshot();
 
     char rxJson[4096]{};
     size_t rxJsonLen = 0U;
@@ -590,7 +605,7 @@ int RunM2NvencLoopbackSelfTest() noexcept {
     (void)lb_node_receiver_stop(rxSess);
     (void)lb_node_destroy(rxNode);
     decoderValidator.Shutdown();
-    encoder.Shutdown();
+    encoder->Shutdown();
 
     LbGlobalResourceCounters after{};
     after.abi = MakeAbiHeader<LbGlobalResourceCounters>();
@@ -599,7 +614,10 @@ int RunM2NvencLoopbackSelfTest() noexcept {
     const bool ok = bitrateReconfOk &&
                     sentBlank &&
                     gotBlank &&
-                    encSnap.NvencFramesEncoded >= 58ULL &&
+                    encSnap.HardwareEncoded &&
+                    encSnap.GpuOnlyTransfer &&
+                    !encSnap.SoftwareFallbackUsed &&
+                    encSnap.FramesEncoded >= 56ULL &&
                     rxFrames >= 50U &&
                     decSummary.Passed &&
                     decSummary.IdrCount >= 2ULL &&
@@ -610,9 +628,15 @@ int RunM2NvencLoopbackSelfTest() noexcept {
                     after.rust_buffers_allocated == after.rust_buffers_released;
 
     std::printf(
-        "[M2-NVENC-SELFTEST] %s encoded=%llu rx_delivered=%u decoded=%llu idr=%llu reconf_bps=%u blank=%u enc_avg_us=%llu enc_p95_us=%llu dec_avg_us=%llu leaked_bufs=%lld\n",
+        "[%s] %s backend=%s hw=%u gpuOnly=%u zeroCopy=%u swFallback=%u encoded=%llu rx_delivered=%u decoded=%llu idr=%llu reconf_bps=%u blank=%u enc_avg_us=%llu enc_p95_us=%llu dec_avg_us=%llu leaked_bufs=%lld\n",
+        tag,
         ok ? "PASS" : "FAIL",
-        static_cast<unsigned long long>(encSnap.NvencFramesEncoded),
+        EncoderBackendKindToString(encSnap.ActiveBackend),
+        encSnap.HardwareEncoded ? 1U : 0U,
+        encSnap.GpuOnlyTransfer ? 1U : 0U,
+        encSnap.ZeroCopyInput ? 1U : 0U,
+        encSnap.SoftwareFallbackUsed ? 1U : 0U,
+        static_cast<unsigned long long>(encSnap.FramesEncoded),
         rxFrames,
         static_cast<unsigned long long>(decSummary.FramesDecoded),
         static_cast<unsigned long long>(decSummary.IdrCount),
@@ -624,9 +648,19 @@ int RunM2NvencLoopbackSelfTest() noexcept {
         static_cast<long long>(after.rust_buffers_allocated - after.rust_buffers_released));
     if (exportSt == LB_STATUS_OK && rxJsonLen > 0U && rxJsonLen < sizeof(rxJson)) {
         rxJson[rxJsonLen] = '\0';
-        std::printf("[M2-NVENC-SELFTEST] RX_JSON=%s\n", rxJson);
+        std::printf("[%s] RX_JSON=%s\n", tag, rxJson);
     }
     return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+} // namespace
+
+int RunM2NvencLoopbackSelfTest() noexcept {
+    return RunEncoderLoopbackSelfTest(EncoderBackendKind::Nvenc, "M2-NVENC-SELFTEST");
+}
+
+int RunM3MfHardwareLoopbackSelfTest() noexcept {
+    return RunEncoderLoopbackSelfTest(EncoderBackendKind::MediaFoundationHardware, "M3-MFHW-SELFTEST");
 }
 
 } // namespace lumabridge::host

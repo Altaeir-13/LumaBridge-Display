@@ -4201,6 +4201,7 @@ mod tests {
 
     #[test]
     fn ffi_host_submit_h264_nonblocking_under_pacing_and_propagates_bitrate_feedback() {
+        let _counter_guard = crate::tests::lock_global_resource_counters_for_test();
         let mut before = crate::LbGlobalResourceCounters {
             abi: LbAbiHeader::new::<crate::LbGlobalResourceCounters>(),
             active_instances: 0,
