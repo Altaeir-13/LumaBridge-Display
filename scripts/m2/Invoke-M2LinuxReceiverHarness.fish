@@ -363,6 +363,8 @@ end
 function __lb_on_sig --on-signal INT --on-signal TERM --on-signal HUP --on-signal QUIT
     set -g __lb_sig_aborted 143
     __lb_cleanup_fw
+    functions -e __lb_on_sig
+    command kill -TERM $fish_pid
     exit 143
 end
 

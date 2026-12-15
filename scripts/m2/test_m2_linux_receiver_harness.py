@@ -189,6 +189,7 @@ if [ -n "$diag" ]; then
   echo "[LB-FFI][STATE] role=receiver corr=$corr attempt=0 utc=1796170000 elapsed_ms=1 transport=quic-datagram listeners=pair=open,op=open phase=pairing_accept event=listeners_bound" >> "$diag"
 fi
 if [ "{rx_sleep_secs}" != "0.0" ] && [ "{rx_sleep_secs}" != "0" ]; then
+  echo "[MOCK-RX] SLEEP_READY"
   sleep "{rx_sleep_secs}"
 fi
 exit 0
@@ -485,9 +486,9 @@ def main() -> int:
             ],
             env,
             send_signal=signal.SIGTERM,
-            wait_for_text="Launching receiver",
+            wait_for_text="[MOCK-RX] SLEEP_READY",
         )
-        assert rc != 0
+        assert rc != 0, f"Expected non-zero rc on SIGTERM, got rc={rc}; out={out!r}"
         state = json.loads(fw_state.read_text(encoding="utf-8"))
         assert state["rules"] == [], f"SIGTERM left residual rules: {state['rules']}"
     print("[PASS] 7. Signal cleanup (SIGTERM) removes owned rules (F05)")
