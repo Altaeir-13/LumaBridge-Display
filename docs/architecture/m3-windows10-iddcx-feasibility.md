@@ -29,7 +29,9 @@ From `windows/driver/LumaBridgeIddDriver/`:
 1. **Unverified Runtime Behavior on `19041+`:** Changing the INF target build from `22000` to `19041` requires full `Inf2Cat`, `TestSigning` installation, `WUDFHost.exe` stability soak, and display arrival/departure verification on a physical Windows 10 `19041+` machine.
 2. **Driver Signing & Protected Baseline:** Modifying `LumaBridgeIddDriver.inf` without physical Win10 hardware to qualify it would invalidate M2's signed Win11 test baseline without producing Win10 evidence. Therefore, `LumaBridgeIddDriver.inf` is intentionally left unmodified in M3.
 
-## 4. Recommendation
+## 4. Recommendation & Normative M3 Classification
 
+- **Normative M3 Scope (`UNIVERSAL_ROADMAP.md`):** M3 requires this documented Windows 10 feasibility spike and explicitly states to *"manter Windows 10 como 'não suportado para extensão' até passar integralmente por testes em máquina Windows 10 real"*. Physical Windows 10 certification is **not** a mandatory closure gate for `M3_COMPLETE = True`.
 - Keep `LumaBridgeIddDriver.inf` at `22000+` until a dedicated Windows 10 `19041+` test host is available to qualify `NT$ARCH$.10.0...19041`.
-- On Windows 10 `19041+` today, **MIRROR mode** (`WindowsMirrorSource`) and **Windows Receiver** (`lumabridge-windows-receiver.exe`) provide the driverless streaming path, while Windows 10 **EXTEND** remains `Condicional, investigativo` (`PENDING_PHYSICAL_VALIDATION`).
+- On Windows 10 `19041+` today, **MIRROR mode** (`WindowsMirrorSource`) and **Windows Receiver** (`lumabridge-windows-receiver.exe`) provide the driverless streaming path, while Windows 10 **EXTEND** remains explicitly **not supported (`Condicional, investigativo`)** until physically validated on real Windows 10 hardware.
+- Physical campaign procedures for M3 closure are documented in [m3-physical-qualification-runbook.md](../setup/m3-physical-qualification-runbook.md).
