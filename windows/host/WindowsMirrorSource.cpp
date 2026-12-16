@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "WindowsMirrorSource.h"
 
+#include <dxgi1_5.h>
 #include <roapi.h>
 #include <winstring.h>
 #include <Windows.Graphics.Capture.Interop.h>
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <thread>
 
@@ -379,20 +381,35 @@ DxgiDesktopDuplicationBackend::CreateSession(
         return FAILED(hr) ? hr : E_FAIL;
     }
 
-    Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
-    hr = targetOutput.As(&output1);
-    if (FAILED(hr) || output1 == nullptr)
+    Microsoft::WRL::ComPtr<IDXGIOutput5> output5;
+    if (SUCCEEDED(targetOutput.As(&output5)) && output5 != nullptr)
     {
-        DestroySession();
-        return FAILED(hr) ? hr : E_NOINTERFACE;
+        const DXGI_FORMAT supportedFormats[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
+        hr = output5->DuplicateOutput1(
+            m_device.Get(),
+            0U,
+            static_cast<UINT>(ARRAYSIZE(supportedFormats)),
+            supportedFormats,
+            &m_duplication);
     }
+    if (m_duplication == nullptr)
+    {
+        Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
+        hr = targetOutput.As(&output1);
+        if (FAILED(hr) || output1 == nullptr)
+        {
+            DestroySession();
+            return FAILED(hr) ? hr : E_NOINTERFACE;
+        }
 
-    hr = output1->DuplicateOutput(m_device.Get(), &m_duplication);
+        hr = output1->DuplicateOutput(m_device.Get(), &m_duplication);
+    }
     if (FAILED(hr) || m_duplication == nullptr)
     {
         DestroySession();
         return FAILED(hr) ? hr : E_FAIL;
     }
+    m_hasReceivedVisualFrame = false;
 
     DXGI_OUTDUPL_DESC duplDesc{};
     m_duplication->GetDesc(&duplDesc);
@@ -431,43 +448,207 @@ DxgiDesktopDuplicationBackend::EnsureCopyTexture(
     uint32_t height,
     DXGI_FORMAT format) noexcept
 {
+    (void)format;
     if (m_device == nullptr)
     {
         return E_NOT_VALID_STATE;
     }
-    if (m_workingCopyRing[0] != nullptr && m_workingCopyRing[1] != nullptr &&
-        m_width == width && m_height == height && m_format == format)
+    constexpr DXGI_FORMAT kNormalizedFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bool allAllocated = true;
+    for (size_t i = 0U; i < kCopyRingSize; ++i)
+    {
+        if (m_workingCopyRing[i] == nullptr)
+        {
+            allAllocated = false;
+            break;
+        }
+    }
+    if (allAllocated && m_width == width && m_height == height && m_format == kNormalizedFormat)
     {
         return S_OK;
     }
 
-    m_workingCopyRing[0].Reset();
-    m_workingCopyRing[1].Reset();
+    for (auto& slot : m_workingCopyRing)
+    {
+        slot.Reset();
+    }
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
     desc.Height = height;
     desc.MipLevels = 1U;
     desc.ArraySize = 1U;
-    desc.Format = format;
+    desc.Format = kNormalizedFormat;
     desc.SampleDesc.Count = 1U;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
-    for (size_t i = 0U; i < 2U; ++i)
+    for (size_t i = 0U; i < kCopyRingSize; ++i)
     {
         const HRESULT hr = m_device->CreateTexture2D(&desc, nullptr, &m_workingCopyRing[i]);
         if (FAILED(hr) || m_workingCopyRing[i] == nullptr)
         {
-            m_workingCopyRing[0].Reset();
-            m_workingCopyRing[1].Reset();
+            for (auto& slot : m_workingCopyRing)
+            {
+                slot.Reset();
+            }
             return FAILED(hr) ? hr : E_FAIL;
         }
     }
     m_width = width;
     m_height = height;
-    m_format = format;
+    m_format = kNormalizedFormat;
     m_copyRingCursor = 0U;
     return S_OK;
+}
+
+HRESULT
+DxgiDesktopDuplicationBackend::EnsureFormatConverterProcessor(
+    uint32_t srcWidth,
+    uint32_t srcHeight,
+    uint32_t dstWidth,
+    uint32_t dstHeight) noexcept
+{
+    if (m_device == nullptr || m_context == nullptr)
+    {
+        return E_NOT_VALID_STATE;
+    }
+    if (m_videoProcessor != nullptr &&
+        m_vpSrcWidth == srcWidth &&
+        m_vpSrcHeight == srcHeight &&
+        m_vpDstWidth == dstWidth &&
+        m_vpDstHeight == dstHeight)
+    {
+        return S_OK;
+    }
+
+    m_videoProcessor.Reset();
+    m_videoProcEnum.Reset();
+    if (m_videoDevice == nullptr)
+    {
+        HRESULT hr = m_device.As(&m_videoDevice);
+        if (FAILED(hr) || m_videoDevice == nullptr)
+        {
+            return FAILED(hr) ? hr : E_NOINTERFACE;
+        }
+    }
+    if (m_videoContext == nullptr)
+    {
+        HRESULT hr = m_context.As(&m_videoContext);
+        if (FAILED(hr) || m_videoContext == nullptr)
+        {
+            return FAILED(hr) ? hr : E_NOINTERFACE;
+        }
+    }
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC contentDesc{};
+    contentDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    contentDesc.InputWidth = srcWidth;
+    contentDesc.InputHeight = srcHeight;
+    contentDesc.OutputWidth = dstWidth;
+    contentDesc.OutputHeight = dstHeight;
+    contentDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+
+    HRESULT hr = m_videoDevice->CreateVideoProcessorEnumerator(&contentDesc, &m_videoProcEnum);
+    if (FAILED(hr) || m_videoProcEnum == nullptr)
+    {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    hr = m_videoDevice->CreateVideoProcessor(m_videoProcEnum.Get(), 0U, &m_videoProcessor);
+    if (FAILED(hr) || m_videoProcessor == nullptr)
+    {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    m_vpSrcWidth = srcWidth;
+    m_vpSrcHeight = srcHeight;
+    m_vpDstWidth = dstWidth;
+    m_vpDstHeight = dstHeight;
+    return S_OK;
+}
+
+HRESULT
+DxgiDesktopDuplicationBackend::CopyOrConvertToBgraRingSlot(
+    ID3D11Texture2D* srcTex,
+    DXGI_FORMAT srcFormat,
+    uint32_t srcWidth,
+    uint32_t srcHeight,
+    uint32_t copyW,
+    uint32_t copyH,
+    UINT srcLeft,
+    UINT srcTop,
+    bool useSubregion,
+    ID3D11Texture2D* dstTex,
+    bool& outConverted) noexcept
+{
+    outConverted = false;
+    if (srcTex == nullptr || dstTex == nullptr || m_context == nullptr)
+    {
+        return E_INVALIDARG;
+    }
+
+    if (srcFormat == DXGI_FORMAT_B8G8R8A8_UNORM || srcFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+    {
+        if (useSubregion)
+        {
+            D3D11_BOX box{srcLeft, srcTop, 0U, srcLeft + copyW, srcTop + copyH, 1U};
+            m_context->CopySubresourceRegion(dstTex, 0U, 0U, 0U, 0U, srcTex, 0U, &box);
+        }
+        else
+        {
+            m_context->CopyResource(dstTex, srcTex);
+        }
+        return S_OK;
+    }
+
+    HRESULT hr = EnsureFormatConverterProcessor(srcWidth, srcHeight, copyW, copyH);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivDesc{};
+    ivDesc.FourCC = 0U;
+    ivDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    ivDesc.Texture2D.MipSlice = 0U;
+    ivDesc.Texture2D.ArraySlice = 0U;
+
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> inView;
+    hr = m_videoDevice->CreateVideoProcessorInputView(srcTex, m_videoProcEnum.Get(), &ivDesc, &inView);
+    if (FAILED(hr) || inView == nullptr)
+    {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovDesc{};
+    ovDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    ovDesc.Texture2D.MipSlice = 0U;
+
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> outView;
+    hr = m_videoDevice->CreateVideoProcessorOutputView(dstTex, m_videoProcEnum.Get(), &ovDesc, &outView);
+    if (FAILED(hr) || outView == nullptr)
+    {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    RECT srcRect{
+        static_cast<LONG>(srcLeft),
+        static_cast<LONG>(srcTop),
+        static_cast<LONG>(srcLeft + copyW),
+        static_cast<LONG>(srcTop + copyH)};
+    RECT dstRect{0, 0, static_cast<LONG>(copyW), static_cast<LONG>(copyH)};
+    m_videoContext->VideoProcessorSetStreamSourceRect(m_videoProcessor.Get(), 0U, TRUE, &srcRect);
+    m_videoContext->VideoProcessorSetStreamDestRect(m_videoProcessor.Get(), 0U, TRUE, &dstRect);
+    m_videoContext->VideoProcessorSetOutputTargetRect(m_videoProcessor.Get(), TRUE, &dstRect);
+
+    D3D11_VIDEO_PROCESSOR_STREAM stream{};
+    stream.Enable = TRUE;
+    stream.pInputSurface = inView.Get();
+    hr = m_videoContext->VideoProcessorBlt(m_videoProcessor.Get(), outView.Get(), 0U, 1U, &stream);
+    if (SUCCEEDED(hr))
+    {
+        outConverted = true;
+    }
+    return hr;
 }
 
 HRESULT
@@ -484,39 +665,116 @@ DxgiDesktopDuplicationBackend::AcquireNextFrame(
         return E_NOT_VALID_STATE;
     }
 
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     DXGI_OUTDUPL_FRAME_INFO frameInfo{};
     Microsoft::WRL::ComPtr<IDXGIResource> desktopResource;
-    const HRESULT hr = m_duplication->AcquireNextFrame(timeoutMs, &frameInfo, &desktopResource);
-    outFrame.RawHResult = hr;
 
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+    while (true)
     {
-        outFrame.Status = MirrorFrameStatus::TimeoutNoNewFrame;
-        return S_OK;
-    }
-    if (hr == E_ACCESSDENIED)
-    {
-        // UAC / Winlogon secure desktop active: never emit stale pixels.
-        outFrame.Status = MirrorFrameStatus::ProtectedBlankRequired;
-        outFrame.ProtectedContentDetected = true;
-        return S_OK;
-    }
-    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_SESSION_DISCONNECTED)
-    {
-        DestroySession();
-        outFrame.Status = MirrorFrameStatus::ModeOrTopologyChanged;
-        return S_OK;
-    }
-    if (IsDeviceRemovedHr(hr))
-    {
-        DestroySession();
-        outFrame.Status = MirrorFrameStatus::DeviceLost;
-        return hr;
-    }
-    if (FAILED(hr) || desktopResource == nullptr)
-    {
-        outFrame.Status = MirrorFrameStatus::FatalError;
-        return FAILED(hr) ? hr : E_FAIL;
+        UINT remainingMs = 0U;
+        if (timeoutMs > 0U)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < deadline)
+            {
+                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                remainingMs = static_cast<UINT>((std::max<long long>)(1LL, rem));
+            }
+        }
+
+        desktopResource.Reset();
+        frameInfo = DXGI_OUTDUPL_FRAME_INFO{};
+        const HRESULT hr = m_duplication->AcquireNextFrame(remainingMs, &frameInfo, &desktopResource);
+        outFrame.RawHResult = hr;
+
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+        {
+            outFrame.Status = MirrorFrameStatus::TimeoutNoNewFrame;
+            return S_OK;
+        }
+        if (hr == E_ACCESSDENIED)
+        {
+            // UAC / Winlogon secure desktop active: never emit stale pixels.
+            outFrame.Status = MirrorFrameStatus::ProtectedBlankRequired;
+            outFrame.ProtectedContentDetected = true;
+            return S_OK;
+        }
+        if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_SESSION_DISCONNECTED)
+        {
+            DestroySession();
+            outFrame.Status = MirrorFrameStatus::ModeOrTopologyChanged;
+            return S_OK;
+        }
+        if (IsDeviceRemovedHr(hr))
+        {
+            DestroySession();
+            outFrame.Status = MirrorFrameStatus::DeviceLost;
+            return hr;
+        }
+        if (FAILED(hr) || desktopResource == nullptr)
+        {
+            outFrame.Status = MirrorFrameStatus::FatalError;
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
+        if (frameInfo.ProtectedContentMaskedOut != FALSE)
+        {
+            (void)m_duplication->ReleaseFrame();
+            outFrame.Status = MirrorFrameStatus::ProtectedBlankRequired;
+            outFrame.ProtectedContentDetected = true;
+            return S_OK;
+        }
+
+        const bool hasVisualUpdate =
+            (frameInfo.LastPresentTime.QuadPart != 0LL) || (frameInfo.AccumulatedFrames > 0U);
+        const bool isCursorOnly =
+            (!hasVisualUpdate && frameInfo.LastMouseUpdateTime.QuadPart != 0LL);
+        if (isCursorOnly || (!hasVisualUpdate && m_hasReceivedVisualFrame))
+        {
+            (void)m_duplication->ReleaseFrame();
+            if (isCursorOnly)
+            {
+                ++outFrame.CursorOnlyUpdatesSkipped;
+            }
+            else
+            {
+                ++outFrame.NonVisualAcquiresSkipped;
+            }
+            if (timeoutMs == 0U || std::chrono::steady_clock::now() >= deadline)
+            {
+                outFrame.Status = MirrorFrameStatus::TimeoutNoNewFrame;
+                outFrame.RawHResult = DXGI_ERROR_WAIT_TIMEOUT;
+                return S_OK;
+            }
+            continue;
+        }
+
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> candidateTex;
+        const HRESULT candidateTexHr = desktopResource.As(&candidateTex);
+        if (SUCCEEDED(candidateTexHr) && candidateTex != nullptr && !hasVisualUpdate)
+        {
+            D3D11_TEXTURE2D_DESC candDesc{};
+            candidateTex->GetDesc(&candDesc);
+            if (candDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+                candDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+            {
+                (void)m_duplication->ReleaseFrame();
+                ++outFrame.NonVisualAcquiresSkipped;
+                if (timeoutMs == 0U || std::chrono::steady_clock::now() >= deadline)
+                {
+                    outFrame.Status = MirrorFrameStatus::TimeoutNoNewFrame;
+                    outFrame.RawHResult = DXGI_ERROR_WAIT_TIMEOUT;
+                    return S_OK;
+                }
+                continue;
+            }
+        }
+
+        if (hasVisualUpdate)
+        {
+            m_hasReceivedVisualFrame = true;
+        }
+        break;
     }
 
     struct ScopedDuplRelease final
@@ -530,13 +788,6 @@ DxgiDesktopDuplicationBackend::AcquireNextFrame(
             }
         }
     } releaseGuard{m_duplication.Get()};
-
-    if (frameInfo.ProtectedContentMaskedOut != FALSE)
-    {
-        outFrame.Status = MirrorFrameStatus::ProtectedBlankRequired;
-        outFrame.ProtectedContentDetected = true;
-        return S_OK;
-    }
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> desktopTex;
     HRESULT texHr = desktopResource.As(&desktopTex);
@@ -593,8 +844,8 @@ DxgiDesktopDuplicationBackend::AcquireNextFrame(
     }
 
     const HRESULT copyHr = EnsureCopyTexture(copyW, copyH, srcDesc.Format);
-    const size_t slotIdx = m_copyRingCursor % 2U;
-    m_copyRingCursor = (m_copyRingCursor + 1U) % 2U;
+    const size_t slotIdx = m_copyRingCursor % kCopyRingSize;
+    m_copyRingCursor = (m_copyRingCursor + 1U) % kCopyRingSize;
     ID3D11Texture2D* dstTex = m_workingCopyRing[slotIdx].Get();
     if (FAILED(copyHr) || dstTex == nullptr)
     {
@@ -603,14 +854,28 @@ DxgiDesktopDuplicationBackend::AcquireNextFrame(
         return copyHr;
     }
 
-    if (useSubregion)
+    bool converted = false;
+    const HRESULT normHr = CopyOrConvertToBgraRingSlot(
+        desktopTex.Get(),
+        srcDesc.Format,
+        srcDesc.Width,
+        srcDesc.Height,
+        copyW,
+        copyH,
+        srcLeft,
+        srcTop,
+        useSubregion,
+        dstTex,
+        converted);
+    if (FAILED(normHr))
     {
-        D3D11_BOX box{srcLeft, srcTop, 0U, srcLeft + copyW, srcTop + copyH, 1U};
-        m_context->CopySubresourceRegion(dstTex, 0U, 0U, 0U, 0U, desktopTex.Get(), 0U, &box);
+        outFrame.Status = IsDeviceRemovedHr(normHr) ? MirrorFrameStatus::DeviceLost : MirrorFrameStatus::FatalError;
+        outFrame.RawHResult = normHr;
+        return normHr;
     }
-    else
+    if (converted)
     {
-        m_context->CopyResource(dstTex, desktopTex.Get());
+        ++outFrame.FormatConversionsPerformed;
     }
 
     outFrame.Status = MirrorFrameStatus::Acquired;
@@ -628,9 +893,20 @@ DxgiDesktopDuplicationBackend::AcquireNextFrame(
 void
 DxgiDesktopDuplicationBackend::DestroySession() noexcept
 {
-    m_workingCopyRing[0].Reset();
-    m_workingCopyRing[1].Reset();
+    for (auto& slot : m_workingCopyRing)
+    {
+        slot.Reset();
+    }
+    m_videoProcessor.Reset();
+    m_videoProcEnum.Reset();
+    m_videoContext.Reset();
+    m_videoDevice.Reset();
+    m_vpSrcWidth = 0U;
+    m_vpSrcHeight = 0U;
+    m_vpDstWidth = 0U;
+    m_vpDstHeight = 0U;
     m_copyRingCursor = 0U;
+    m_hasReceivedVisualFrame = false;
     m_windowTarget = WindowTargetInfo{};
     m_duplication.Reset();
     m_context.Reset();
@@ -707,7 +983,8 @@ struct WgcWindowCaptureBackend::Impl final
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem> CaptureItem{};
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool> FramePool{};
     Microsoft::WRL::ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession> CaptureSession{};
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> WorkingCopyRing[2]{};
+    static constexpr size_t kWgcCopyRingSize = 3U;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> WorkingCopyRing[kWgcCopyRingSize]{};
     size_t CopyRingCursor{0U};
     uint32_t Width{0U};
     uint32_t Height{0U};
@@ -754,12 +1031,23 @@ struct WgcWindowCaptureBackend::Impl final
         {
             return E_NOT_VALID_STATE;
         }
-        if (WorkingCopyRing[0] != nullptr && WorkingCopyRing[1] != nullptr && Width == w && Height == h)
+        bool allAllocated = true;
+        for (size_t i = 0U; i < kWgcCopyRingSize; ++i)
+        {
+            if (WorkingCopyRing[i] == nullptr)
+            {
+                allAllocated = false;
+                break;
+            }
+        }
+        if (allAllocated && Width == w && Height == h)
         {
             return S_OK;
         }
-        WorkingCopyRing[0].Reset();
-        WorkingCopyRing[1].Reset();
+        for (auto& slot : WorkingCopyRing)
+        {
+            slot.Reset();
+        }
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = w;
         desc.Height = h;
@@ -769,13 +1057,15 @@ struct WgcWindowCaptureBackend::Impl final
         desc.SampleDesc.Count = 1U;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        for (size_t i = 0U; i < 2U; ++i)
+        for (size_t i = 0U; i < kWgcCopyRingSize; ++i)
         {
             const HRESULT hr = Device->CreateTexture2D(&desc, nullptr, &WorkingCopyRing[i]);
             if (FAILED(hr) || WorkingCopyRing[i] == nullptr)
             {
-                WorkingCopyRing[0].Reset();
-                WorkingCopyRing[1].Reset();
+                for (auto& slot : WorkingCopyRing)
+                {
+                    slot.Reset();
+                }
                 return FAILED(hr) ? hr : E_FAIL;
             }
         }
@@ -807,8 +1097,10 @@ struct WgcWindowCaptureBackend::Impl final
         }
         CaptureItem.Reset();
         WinRtDevice.Reset();
-        WorkingCopyRing[0].Reset();
-        WorkingCopyRing[1].Reset();
+        for (auto& slot : WorkingCopyRing)
+        {
+            slot.Reset();
+        }
         Context.Reset();
         Device.Reset();
         Width = 0U;
@@ -1182,8 +1474,8 @@ WgcWindowCaptureBackend::AcquireNextFrame(
         return hr;
     }
 
-    const size_t slotIdx = m_impl->CopyRingCursor % 2U;
-    m_impl->CopyRingCursor = (m_impl->CopyRingCursor + 1U) % 2U;
+    const size_t slotIdx = m_impl->CopyRingCursor % Impl::kWgcCopyRingSize;
+    m_impl->CopyRingCursor = (m_impl->CopyRingCursor + 1U) % Impl::kWgcCopyRingSize;
     ID3D11Texture2D* dstTex = m_impl->WorkingCopyRing[slotIdx].Get();
     D3D11_BOX box{0U, 0U, 0U, copyW, copyH, 1U};
     m_impl->Context->CopySubresourceRegion(dstTex, 0U, 0U, 0U, 0U, wgcTex.Get(), 0U, &box);
@@ -1375,6 +1667,12 @@ WindowsMirrorSource::RecreateSession() noexcept
 MirrorFrameResult
 WindowsMirrorSource::AcquireNextFrame() noexcept
 {
+    return AcquireNextFrame(m_config.AcquireTimeoutMs);
+}
+
+MirrorFrameResult
+WindowsMirrorSource::AcquireNextFrame(uint32_t timeoutMsOverride) noexcept
+{
     MirrorFrameResult res{};
     res.SourceMode = CaptureSourceMode::Mirror;
     res.IsRealDesktopExtension = false;
@@ -1406,8 +1704,14 @@ WindowsMirrorSource::AcquireNextFrame() noexcept
     }
 
     MirrorBackendFrame raw{};
-    const HRESULT hr = activeBackend->AcquireNextFrame(m_config.AcquireTimeoutMs, m_config.IncludeCursor, raw);
-    m_metrics.LastHResult = raw.RawHResult;
+    const HRESULT hr = activeBackend->AcquireNextFrame(timeoutMsOverride, m_config.IncludeCursor, raw);
+    m_metrics.CursorOnlyUpdatesSkipped += raw.CursorOnlyUpdatesSkipped;
+    m_metrics.NonVisualAcquiresSkipped += raw.NonVisualAcquiresSkipped;
+    m_metrics.FormatConversionsPerformed += raw.FormatConversionsPerformed;
+    if (raw.Status != MirrorFrameStatus::TimeoutNoNewFrame)
+    {
+        m_metrics.LastHResult = raw.RawHResult;
+    }
 
     res.Status = raw.Status;
     res.CaptureQpcTime = QueryQpcNow();

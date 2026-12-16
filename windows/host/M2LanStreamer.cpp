@@ -156,6 +156,7 @@ struct M2LanStreamer::Impl {
     uint16_t gopId{1U};
     uint32_t lastAppliedBitrateBps{15000000U};
     std::chrono::steady_clock::time_point lastReconfAt{};
+    M2LanStreamMetricsSnapshot metrics{};
 };
 
 M2LanStreamer::~M2LanStreamer() noexcept {
@@ -273,11 +274,19 @@ bool M2LanStreamer::SubmitEncodedPacket(
     meta.display_id = 0U;
     meta.gop_id = m_impl->gopId;
 
+    ++m_impl->metrics.PacketsSubmittedToTransport;
     const LbStatus st = lb_node_host_submit_h264(
         m_impl->session,
         &meta,
         pkt.Bitstream.data(),
         pkt.Bitstream.size());
+    if (st == LB_STATUS_OK) {
+        ++m_impl->metrics.FramesAcceptedByTransport;
+    } else if (st == LB_STATUS_BACKPRESSURE) {
+        ++m_impl->metrics.TransportBackpressureDrops;
+    } else {
+        ++m_impl->metrics.TransportSubmitErrors;
+    }
     const bool terminalSubmitError =
         (st == LB_STATUS_INVALID_STATE || st == LB_STATUS_FAULTED);
     if (st != LB_STATUS_OK && (st != LB_STATUS_BACKPRESSURE || terminalSubmitError)) {
@@ -292,8 +301,13 @@ bool M2LanStreamer::SubmitEncodedPacket(
     LbHostFeedback fb{};
     fb.abi = MakeAbiHeader<LbHostFeedback>();
     if (lb_node_host_get_telemetry(m_impl->session, &tel, &fb) == LB_STATUS_OK) {
+        m_impl->metrics.CoreFramesSent = tel.frames_sent;
+        m_impl->metrics.CoreFramesDelivered = tel.frames_delivered;
+        m_impl->metrics.CoreDroppedFrames = tel.dropped_frames;
+        m_impl->metrics.CoreIdrRequests = tel.idr_requests;
         if (outForceIdr != nullptr && fb.force_idr_requested != 0U) {
             *outForceIdr = true;
+            ++m_impl->metrics.RemoteForceIdrRequests;
         }
         if (outSessionClosed != nullptr && fb.session_closed != 0U) {
             *outSessionClosed = true;
@@ -310,6 +324,7 @@ bool M2LanStreamer::SubmitEncodedPacket(
                 m_impl->lastAppliedBitrateBps = clampedRec;
                 m_impl->lastReconfAt = std::chrono::steady_clock::now();
                 *outNewBitrateBps = clampedRec;
+                ++m_impl->metrics.DynamicBitrateReconfigurations;
             }
         }
     }
@@ -334,12 +349,16 @@ bool M2LanStreamer::SendProtectedBlank(uint64_t tsUs) noexcept {
     if (m_impl == nullptr || m_impl->session == nullptr) {
         return false;
     }
-    return lb_node_host_send_protected_blank(
-               m_impl->session,
-               0U,
-               m_impl->nextFrameId++,
-               m_impl->gopId,
-               tsUs) == LB_STATUS_OK;
+    const bool ok = lb_node_host_send_protected_blank(
+                        m_impl->session,
+                        0U,
+                        m_impl->nextFrameId++,
+                        m_impl->gopId,
+                        tsUs) == LB_STATUS_OK;
+    if (ok) {
+        ++m_impl->metrics.ProtectedBlanksSent;
+    }
+    return ok;
 }
 
 void M2LanStreamer::Stop() noexcept {
@@ -347,9 +366,21 @@ void M2LanStreamer::Stop() noexcept {
         return;
     }
     if (m_impl->session != nullptr) {
+        LbNodeTelemetry tel{};
+        tel.abi = MakeAbiHeader<LbNodeTelemetry>();
+        LbHostFeedback fb{};
+        fb.abi = MakeAbiHeader<LbHostFeedback>();
+        if (lb_node_host_get_telemetry(m_impl->session, &tel, &fb) == LB_STATUS_OK) {
+            m_impl->metrics.CoreFramesSent = tel.frames_sent;
+            m_impl->metrics.CoreFramesDelivered = tel.frames_delivered;
+            m_impl->metrics.CoreDroppedFrames = tel.dropped_frames;
+            m_impl->metrics.CoreIdrRequests = tel.idr_requests;
+        }
         (void)lb_node_host_close(m_impl->session);
         m_impl->session = nullptr;
     }
+    m_lastMetrics = m_impl->metrics;
+    m_lastMetrics.Active = true;
     if (m_impl->node != nullptr) {
         (void)lb_node_destroy(m_impl->node);
         m_impl->node = nullptr;
@@ -360,6 +391,15 @@ void M2LanStreamer::Stop() noexcept {
 
 bool M2LanStreamer::IsRunning() const noexcept {
     return m_impl != nullptr && m_impl->session != nullptr;
+}
+
+M2LanStreamMetricsSnapshot M2LanStreamer::GetMetricsSnapshot() const noexcept {
+    if (m_impl != nullptr) {
+        M2LanStreamMetricsSnapshot snap = m_impl->metrics;
+        snap.Active = (m_impl->session != nullptr);
+        return snap;
+    }
+    return m_lastMetrics;
 }
 
 namespace {
