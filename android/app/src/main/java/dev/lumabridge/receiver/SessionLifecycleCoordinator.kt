@@ -53,6 +53,9 @@ class SessionLifecycleCoordinator {
         onImmediateInterrupt(stoppedGen)
         return scope.launch(dispatcher) {
             transitionMutex.withLock {
+                if (!isCurrentGeneration(stoppedGen)) {
+                    return@withLock
+                }
                 val prev = activeWorkerJob
                 activeWorkerJob = null
                 prev?.cancelAndJoin()
@@ -73,20 +76,23 @@ class SessionLifecycleCoordinator {
         onImmediateInterruptOld: () -> Unit,
         workerBlock: suspend (generationId: Long) -> Unit,
     ): Job {
+        val startRequestGen = generationCounter.incrementAndGet()
         return scope.launch(dispatcher) {
             transitionMutex.withLock {
-                val existing = activeWorkerJob
-                if (existing?.isActive == true) {
+                if (!isCurrentGeneration(startRequestGen)) {
                     return@withLock
                 }
+                val existing = activeWorkerJob
                 if (existing != null) {
                     onImmediateInterruptOld()
                     existing.cancelAndJoin()
                     activeWorkerJob = null
                 }
-                val newGen = generationCounter.incrementAndGet()
+                if (!isCurrentGeneration(startRequestGen)) {
+                    return@withLock
+                }
                 val job = scope.launch(dispatcher) {
-                    workerBlock(newGen)
+                    workerBlock(startRequestGen)
                 }
                 activeWorkerJob = job
             }

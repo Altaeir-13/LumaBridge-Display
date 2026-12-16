@@ -286,6 +286,24 @@ class ReceiverUnitTests {
         assertTrue(events.contains("old_finally_gated:1"))
         assertFalse(events.any { it.startsWith("old_wiped_state:") })
         assertTrue(events.contains("start:$gen2"))
+
+        // Also verify non-suspending requestStopAsync -> immediate launchStartSerialized never cancels the new start.
+        val startedAsync = CompletableDeferred<Long>()
+        coordinator.requestStopAsync(
+            scope = this,
+            dispatcher = Dispatchers.Default,
+            onImmediateInterrupt = {},
+        )
+        coordinator.launchStartSerialized(
+            scope = this,
+            dispatcher = Dispatchers.Default,
+            onImmediateInterruptOld = {},
+        ) { gen ->
+            startedAsync.complete(gen)
+            delay(500L)
+        }
+        val gen3 = startedAsync.await()
+        assertTrue(coordinator.isCurrentGeneration(gen3))
         coordinator.stopAndJoin()
     }
 
