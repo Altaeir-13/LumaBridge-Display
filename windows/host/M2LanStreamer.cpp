@@ -281,7 +281,7 @@ bool M2LanStreamer::SubmitEncodedPacket(
         pkt.Bitstream.data(),
         pkt.Bitstream.size());
     if (st == LB_STATUS_OK) {
-        ++m_impl->metrics.FramesTransmitted;
+        ++m_impl->metrics.FramesAcceptedByTransport;
     } else if (st == LB_STATUS_BACKPRESSURE) {
         ++m_impl->metrics.TransportBackpressureDrops;
     } else {

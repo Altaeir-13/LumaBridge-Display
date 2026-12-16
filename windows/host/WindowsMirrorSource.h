@@ -130,6 +130,9 @@ struct MirrorSourceMetricsSnapshot
     uint32_t RotationDeg{0U};
     uint64_t FramesAcquired{0ULL};
     uint64_t TimeoutNoChangeCount{0ULL};
+    uint64_t CursorOnlyUpdatesSkipped{0ULL};
+    uint64_t NonVisualAcquiresSkipped{0ULL};
+    uint64_t FormatConversionsPerformed{0ULL};
     uint64_t ProtectedBlanksTriggered{0ULL};
     uint64_t SessionRecreations{0ULL};
     uint64_t ResolutionOrRotationChanges{0ULL};
@@ -154,6 +157,9 @@ struct MirrorBackendFrame
     int32_t PointerY{0};
     bool ProtectedContentDetected{false};
     HRESULT RawHResult{S_OK};
+    uint64_t CursorOnlyUpdatesSkipped{0ULL};
+    uint64_t NonVisualAcquiresSkipped{0ULL};
+    uint64_t FormatConversionsPerformed{0ULL};
     Microsoft::WRL::ComPtr<ID3D11Texture2D> GpuTexture{};
 };
 
@@ -219,13 +225,37 @@ private:
     };
 
     HRESULT EnsureCopyTexture(uint32_t width, uint32_t height, DXGI_FORMAT format) noexcept;
+    HRESULT EnsureFormatConverterProcessor(uint32_t srcWidth, uint32_t srcHeight, uint32_t dstWidth, uint32_t dstHeight) noexcept;
+    HRESULT CopyOrConvertToBgraRingSlot(
+        ID3D11Texture2D* srcTex,
+        DXGI_FORMAT srcFormat,
+        uint32_t srcWidth,
+        uint32_t srcHeight,
+        uint32_t copyW,
+        uint32_t copyH,
+        UINT srcLeft,
+        UINT srcTop,
+        bool useSubregion,
+        ID3D11Texture2D* dstTex,
+        bool& outConverted) noexcept;
     void EnsureDwmLoaded() noexcept;
+
+    static constexpr size_t kCopyRingSize = 3U;
 
     Microsoft::WRL::ComPtr<ID3D11Device> m_device{};
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_context{};
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> m_duplication{};
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_workingCopyRing[2]{};
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_workingCopyRing[kCopyRingSize]{};
+    Microsoft::WRL::ComPtr<ID3D11VideoDevice> m_videoDevice{};
+    Microsoft::WRL::ComPtr<ID3D11VideoContext> m_videoContext{};
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> m_videoProcEnum{};
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessor> m_videoProcessor{};
+    uint32_t m_vpSrcWidth{0U};
+    uint32_t m_vpSrcHeight{0U};
+    uint32_t m_vpDstWidth{0U};
+    uint32_t m_vpDstHeight{0U};
     size_t m_copyRingCursor{0U};
+    bool m_hasReceivedVisualFrame{false};
     WindowTargetInfo m_windowTarget{};
     HMODULE m_dwmModule{nullptr};
     HRESULT(WINAPI* m_pfnDwmGetWindowAttribute)(HWND, DWORD, PVOID, DWORD){nullptr};

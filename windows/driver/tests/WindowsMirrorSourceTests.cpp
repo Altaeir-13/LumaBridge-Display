@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 
 #include "../../host/HostGateEvaluator.h"
+#include "../../host/M2LanStreamer.h"
 #include "../../host/MirrorFramePacer.h"
 #include "../../host/WindowsMirrorSource.h"
 
@@ -645,6 +646,128 @@ TestTimeoutNoNewFrameDoesNotPoisonHostProcessExitedNormally()
     return true;
 }
 
+bool
+TestCursorOnlyAndNonVisualUpdatesSkippedAndAccounted()
+{
+    constexpr const char* kTestName = "CursorOnlyAndNonVisualUpdatesSkippedAndAccounted";
+    auto mock = std::make_unique<MockDuplicationBackend>();
+    MirrorMonitorDescriptor mon{};
+    mon.Width = 1920U;
+    mon.Height = 1080U;
+    mon.IsPrimary = true;
+    mock->Monitors.push_back(mon);
+
+    MirrorBackendFrame fTimeoutWithSkips{};
+    fTimeoutWithSkips.Status = MirrorFrameStatus::TimeoutNoNewFrame;
+    fTimeoutWithSkips.RawHResult = DXGI_ERROR_WAIT_TIMEOUT;
+    fTimeoutWithSkips.CursorOnlyUpdatesSkipped = 12ULL;
+    fTimeoutWithSkips.NonVisualAcquiresSkipped = 3ULL;
+    mock->QueuedFrames.push_back(std::move(fTimeoutWithSkips));
+
+    MirrorBackendFrame fVisual{};
+    fVisual.Status = MirrorFrameStatus::Acquired;
+    fVisual.Width = 1920U;
+    fVisual.Height = 1080U;
+    fVisual.RawHResult = S_OK;
+    fVisual.CursorOnlyUpdatesSkipped = 2ULL;
+    fVisual.FormatConversionsPerformed = 1ULL;
+    fVisual.GpuTexture.Attach(new MockTexture2D());
+    mock->QueuedFrames.push_back(std::move(fVisual));
+
+    WindowsMirrorSource source(std::move(mock));
+    MirrorSourceConfig cfg{};
+    cfg.TargetKind = MirrorTargetKind::Monitor;
+    ASSERT_TRUE(SUCCEEDED(source.Initialize(cfg)));
+
+    const MirrorFrameResult r0 = source.AcquireNextFrame(16U);
+    ASSERT_TRUE(r0.Status == MirrorFrameStatus::TimeoutNoNewFrame);
+    ASSERT_TRUE(r0.GpuTexture == nullptr);
+
+    const MirrorFrameResult r1 = source.AcquireNextFrame(16U);
+    ASSERT_TRUE(r1.Status == MirrorFrameStatus::Acquired);
+    ASSERT_TRUE(r1.GpuTexture != nullptr);
+
+    const MirrorSourceMetricsSnapshot mSnap = source.GetMirrorMetricsSnapshot();
+    ASSERT_TRUE(mSnap.FramesAcquired == 1ULL);
+    ASSERT_TRUE(mSnap.TimeoutNoChangeCount == 1ULL);
+    ASSERT_TRUE(mSnap.CursorOnlyUpdatesSkipped == 14ULL);
+    ASSERT_TRUE(mSnap.NonVisualAcquiresSkipped == 3ULL);
+    ASSERT_TRUE(mSnap.FormatConversionsPerformed == 1ULL);
+    ASSERT_TRUE(SUCCEEDED(mSnap.LastHResult));
+    return true;
+}
+
+bool
+TestTripleBufferedRingAndPacerPreserveValidTextureOwnership()
+{
+    constexpr const char* kTestName = "TripleBufferedRingAndPacerPreserveValidTextureOwnership";
+    static constexpr uint64_t kFreq = 10000000ULL;
+    MirrorFramePacer<MirrorFrameResult> pacer(60U, kFreq);
+    const uint64_t step165Hz = kFreq / 165ULL;
+
+    ComPtr<ID3D11Texture2D> ring[3];
+    for (size_t i = 0U; i < 3U; ++i)
+    {
+        ring[i].Attach(new MockTexture2D());
+    }
+
+    std::vector<ID3D11Texture2D*> emittedPtrs;
+    for (uint64_t idx = 0ULL; idx < 18ULL; ++idx)
+    {
+        MirrorFrameResult f{};
+        f.Status = MirrorFrameStatus::Acquired;
+        f.FrameSequence = idx + 1ULL;
+        f.Width = 1920U;
+        f.Height = 1080U;
+        f.GpuTexture = ring[idx % 3U];
+        MirrorFrameResult out{};
+        if (pacer.OnFrameAcquired(std::move(f), idx * step165Hz, out))
+        {
+            ASSERT_TRUE(out.GpuTexture != nullptr);
+            emittedPtrs.push_back(out.GpuTexture.Get());
+        }
+    }
+    pacer.FlushPendingAtShutdown();
+    const MirrorPacerMetricsSnapshot pSnap = pacer.GetMetricsSnapshot();
+    ASSERT_TRUE(emittedPtrs.size() == pSnap.FramesSelectedForEncode);
+    ASSERT_TRUE(pSnap.FramesSelectedForEncode + pSnap.FramesSkippedByPacer + pSnap.FramesDiscardedAtShutdown == 18ULL);
+    ASSERT_TRUE(!pSnap.HasPendingFrame);
+    return true;
+}
+
+bool
+TestLanMetricsSemanticsAndPipelineStageAccounting()
+{
+    constexpr const char* kTestName = "LanMetricsSemanticsAndPipelineStageAccounting";
+    M2LanStreamMetricsSnapshot lanSnap{};
+    ASSERT_TRUE(!lanSnap.Active);
+    ASSERT_TRUE(lanSnap.PacketsSubmittedToTransport == 0ULL);
+    ASSERT_TRUE(lanSnap.FramesAcceptedByTransport == 0ULL);
+    ASSERT_TRUE(lanSnap.CoreFramesSent == 0ULL);
+    ASSERT_TRUE(lanSnap.CoreFramesDelivered == 0ULL);
+    ASSERT_TRUE(lanSnap.CoreDroppedFrames == 0ULL);
+
+    static constexpr uint64_t kFreq = 10000000ULL;
+    MirrorFramePacer<MirrorFrameResult> pacer(60U, kFreq);
+    const uint64_t step = kFreq / 120ULL;
+    for (uint64_t i = 0ULL; i < 120ULL; ++i)
+    {
+        MirrorFrameResult f{};
+        f.Status = MirrorFrameStatus::Acquired;
+        f.FrameSequence = i + 1ULL;
+        f.GpuTexture.Attach(new MockTexture2D());
+        MirrorFrameResult out{};
+        (void)pacer.OnFrameAcquired(std::move(f), i * step, out);
+    }
+    pacer.DiscardPendingForBlankHold();
+    pacer.RecordDiscardedForBlankHold();
+    pacer.FlushPendingAtShutdown();
+    const MirrorPacerMetricsSnapshot snap = pacer.GetMetricsSnapshot();
+    ASSERT_TRUE(snap.FramesSelectedForEncode + snap.FramesSkippedByPacer +
+                    snap.FramesDiscardedForBlankHold + snap.FramesDiscardedAtShutdown >= 120ULL);
+    return true;
+}
+
 } // namespace
 
 int
@@ -674,6 +797,9 @@ main()
         {"MirrorPacerBlankAndShutdownReleaseTexturesCleanly", &TestMirrorPacerBlankAndShutdownReleaseTexturesCleanly},
         {"MirrorPacerGateEvaluationPreservesEncodeRatio", &TestMirrorPacerGateEvaluationPreservesEncodeRatio},
         {"TimeoutNoNewFrameDoesNotPoisonHostProcessExitedNormally", &TestTimeoutNoNewFrameDoesNotPoisonHostProcessExitedNormally},
+        {"CursorOnlyAndNonVisualUpdatesSkippedAndAccounted", &TestCursorOnlyAndNonVisualUpdatesSkippedAndAccounted},
+        {"TripleBufferedRingAndPacerPreserveValidTextureOwnership", &TestTripleBufferedRingAndPacerPreserveValidTextureOwnership},
+        {"LanMetricsSemanticsAndPipelineStageAccounting", &TestLanMetricsSemanticsAndPipelineStageAccounting},
     };
 
     int passed = 0;

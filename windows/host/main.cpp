@@ -615,6 +615,52 @@ WriteLatencyStatsJson(
     WriteLatencyStatsJsonWithIndent(out, "  ", name, stats, trailingComma);
 }
 
+struct HostEncoderPipelineStats
+{
+    uint64_t EncodeCallsAttempted{0ULL};
+    uint64_t EncodeCallsSucceeded{0ULL};
+    uint64_t EncodeCallsFailed{0ULL};
+    HRESULT EncodeFailedLastHResult{S_OK};
+    uint64_t EncodeFailedUnsupportedFormat{0ULL};
+    uint64_t EncodeFailedDeviceRemoved{0ULL};
+    uint64_t EncodeFailedBusy{0ULL};
+    uint64_t EncodeFailedOther{0ULL};
+    uint64_t PacketsPoppedFromEncoder{0ULL};
+    uint64_t PacketsDiscardedPostEncodeBlankWait{0ULL};
+    uint64_t PacketsDiscardedAtShutdown{0ULL};
+
+    void RecordEncodeAttempt(HRESULT encHr) noexcept
+    {
+        ++EncodeCallsAttempted;
+        if (SUCCEEDED(encHr))
+        {
+            ++EncodeCallsSucceeded;
+            return;
+        }
+        ++EncodeCallsFailed;
+        EncodeFailedLastHResult = encHr;
+        if (encHr == DXGI_ERROR_UNSUPPORTED)
+        {
+            ++EncodeFailedUnsupportedFormat;
+        }
+        else if (encHr == DXGI_ERROR_DEVICE_REMOVED ||
+                 encHr == DXGI_ERROR_DEVICE_RESET ||
+                 encHr == DXGI_ERROR_DEVICE_HUNG ||
+                 encHr == DXGI_ERROR_DRIVER_INTERNAL_ERROR)
+        {
+            ++EncodeFailedDeviceRemoved;
+        }
+        else if (encHr == HRESULT_FROM_WIN32(ERROR_BUSY))
+        {
+            ++EncodeFailedBusy;
+        }
+        else
+        {
+            ++EncodeFailedOther;
+        }
+    }
+};
+
 bool
 WriteJsonSummary(
     const std::wstring& jsonPath,
@@ -635,7 +681,8 @@ WriteJsonSummary(
     uint32_t midSessionProtectedBlankHoldMs,
     const lumabridge::host::VideoEncoderMetricsSnapshot* videoEncoderSnap = nullptr,
     const lumabridge::host::MirrorSourceMetricsSnapshot* mirrorSnap = nullptr,
-    const lumabridge::host::M2LanStreamMetricsSnapshot* lanSnap = nullptr
+    const lumabridge::host::M2LanStreamMetricsSnapshot* lanSnap = nullptr,
+    const HostEncoderPipelineStats* pipeStats = nullptr
     )
 {
     if (jsonPath.empty())
@@ -1067,8 +1114,31 @@ WriteJsonSummary(
             << "    \"DynamicBitrateChangesFailed\": " << videoEncoderSnap->DynamicBitrateChangesFailed << ",\n"
             << "    \"ForceIdrRequests\": " << videoEncoderSnap->ForceIdrRequests << ",\n"
             << "    \"CrossAdapterFramesRejected\": " << videoEncoderSnap->CrossAdapterFramesRejected << ",\n"
-            << "    \"LastHResult\": \"" << veHrBuf << "\"\n"
-            << "  },\n";
+            << "    \"EncodedQueueDepth\": " << videoEncoderSnap->EncodedQueueDepth << ",\n"
+            << "    \"LastHResult\": \"" << veHrBuf << "\"";
+        if (pipeStats != nullptr)
+        {
+            char pipeFailHrBuf[16]{};
+            _snprintf_s(pipeFailHrBuf, sizeof(pipeFailHrBuf), _TRUNCATE, "0x%08lX", static_cast<unsigned long>(pipeStats->EncodeFailedLastHResult));
+            out << ",\n"
+                << "    \"EncodeCallsAttempted\": " << pipeStats->EncodeCallsAttempted << ",\n"
+                << "    \"EncodeCallsSucceeded\": " << pipeStats->EncodeCallsSucceeded << ",\n"
+                << "    \"EncodeCallsFailed\": " << pipeStats->EncodeCallsFailed << ",\n"
+                << "    \"EncodeFailedLastHResult\": \"" << pipeFailHrBuf << "\",\n"
+                << "    \"EncodeFailedUnsupportedFormat\": " << pipeStats->EncodeFailedUnsupportedFormat << ",\n"
+                << "    \"EncodeFailedDeviceRemoved\": " << pipeStats->EncodeFailedDeviceRemoved << ",\n"
+                << "    \"EncodeFailedBusy\": " << pipeStats->EncodeFailedBusy << ",\n"
+                << "    \"EncodeFailedOther\": " << pipeStats->EncodeFailedOther << ",\n"
+                << "    \"PacketsPoppedFromEncoder\": " << pipeStats->PacketsPoppedFromEncoder << ",\n"
+                << "    \"PacketsDiscardedPostEncodeBlankWait\": " << pipeStats->PacketsDiscardedPostEncodeBlankWait << ",\n"
+                << "    \"PacketsDiscardedAtShutdown\": " << pipeStats->PacketsDiscardedAtShutdown << ",\n"
+                << "    \"FramesPendingInEncoderAtShutdown\": " << videoEncoderSnap->EncodedQueueDepth << "\n";
+        }
+        else
+        {
+            out << "\n";
+        }
+        out << "  },\n";
     }
     if (mirrorSnap != nullptr)
     {
@@ -1080,6 +1150,9 @@ WriteJsonSummary(
             << "    \"Height\": " << mirrorSnap->Height << ",\n"
             << "    \"RotationDeg\": " << mirrorSnap->RotationDeg << ",\n"
             << "    \"FramesAcquired\": " << mirrorSnap->FramesAcquired << ",\n"
+            << "    \"CursorOnlyUpdatesSkipped\": " << mirrorSnap->CursorOnlyUpdatesSkipped << ",\n"
+            << "    \"NonVisualAcquiresSkipped\": " << mirrorSnap->NonVisualAcquiresSkipped << ",\n"
+            << "    \"FormatConversionsPerformed\": " << mirrorSnap->FormatConversionsPerformed << ",\n"
             << "    \"TargetFps\": " << mirrorSnap->TargetFps << ",\n"
             << "    \"FramesSelectedForEncode\": " << mirrorSnap->FramesSelectedForEncode << ",\n"
             << "    \"FramesSkippedByPacer\": " << mirrorSnap->FramesSkippedByPacer << ",\n"
@@ -1101,7 +1174,7 @@ WriteJsonSummary(
     {
         out << "  \"LanTransmission\": {\n"
             << "    \"PacketsSubmittedToTransport\": " << lanSnap->PacketsSubmittedToTransport << ",\n"
-            << "    \"FramesTransmitted\": " << lanSnap->FramesTransmitted << ",\n"
+            << "    \"FramesAcceptedByTransport\": " << lanSnap->FramesAcceptedByTransport << ",\n"
             << "    \"TransportBackpressureDrops\": " << lanSnap->TransportBackpressureDrops << ",\n"
             << "    \"TransportSubmitErrors\": " << lanSnap->TransportSubmitErrors << ",\n"
             << "    \"RemoteForceIdrRequests\": " << lanSnap->RemoteForceIdrRequests << ",\n"
@@ -2252,6 +2325,7 @@ wmain(
     lumabridge::host::WindowsMirrorSource mirrorSource;
     bool hasMirrorSnap = false;
     lumabridge::host::MirrorSourceMetricsSnapshot mirrorSnap{};
+    HostEncoderPipelineStats encoderPipeStats{};
     HRESULT runHr = S_OK;
     lumabridge::host::HostConsumerMetricsSnapshot metrics{};
 
@@ -2351,6 +2425,7 @@ wmain(
                         pacedFrame.CaptureQpcTime,
                         pacedFrame.CaptureQpcTime,
                         pacedFrame.QpcFrequency);
+                    encoderPipeStats.RecordEncodeAttempt(encHr);
                     if (FAILED(encHr))
                     {
                         static uint32_t s_mirrorEncodeErrLogs = 0U;
@@ -2372,6 +2447,7 @@ wmain(
                         lumabridge::host::EncodedFramePacket pkt{};
                         while (activeEncoder->TryPopEncodedFrame(pkt))
                         {
+                            ++encoderPipeStats.PacketsPoppedFromEncoder;
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
                             if (lanStreamer.IsRunning())
                             {
@@ -2387,7 +2463,11 @@ wmain(
                                         skipSubmitForBlankHold = true;
                                     }
                                 }
-                                if (!skipSubmitForBlankHold)
+                                if (skipSubmitForBlankHold)
+                                {
+                                    ++encoderPipeStats.PacketsDiscardedPostEncodeBlankWait;
+                                }
+                                else
                                 {
                                     bool remoteForceIdr = false;
                                     uint32_t newBitrateBps = 0U;
@@ -2459,7 +2539,11 @@ wmain(
                                 if (activeEncoder != nullptr)
                                 {
                                     lumabridge::host::EncodedFramePacket discardPkt{};
-                                    while (activeEncoder->TryPopEncodedFrame(discardPkt)) {}
+                                    while (activeEncoder->TryPopEncodedFrame(discardPkt))
+                                    {
+                                        ++encoderPipeStats.PacketsPoppedFromEncoder;
+                                        ++encoderPipeStats.PacketsDiscardedPostEncodeBlankWait;
+                                    }
                                     activeEncoder->RequestForceIdr();
                                 }
                                 std::printf(
@@ -2513,7 +2597,11 @@ wmain(
                         if (activeEncoder != nullptr)
                         {
                             lumabridge::host::EncodedFramePacket discardPkt{};
-                            while (activeEncoder->TryPopEncodedFrame(discardPkt)) {}
+                            while (activeEncoder->TryPopEncodedFrame(discardPkt))
+                            {
+                                ++encoderPipeStats.PacketsPoppedFromEncoder;
+                                ++encoderPipeStats.PacketsDiscardedPostEncodeBlankWait;
+                            }
                             activeEncoder->RequestForceIdr();
                         }
                     }
@@ -2652,7 +2740,8 @@ wmain(
          &nvencBoundDevice,
          &nvencWidth,
          &nvencHeight,
-         &nvencSubmitCount
+         &nvencSubmitCount,
+         &encoderPipeStats
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
          , &lanStreamer,
          hostQpcFreq,
@@ -2797,6 +2886,7 @@ wmain(
                     nullptr,
                     consumer.GetLastFrameReceiveQpc());
             nvencLastHr = encHr;
+            encoderPipeStats.RecordEncodeAttempt(encHr);
             ++nvencSubmitCount;
 
             if (FAILED(encHr) && activeEncoder->IsDeviceRemovedOrReset())
@@ -2837,6 +2927,7 @@ wmain(
             lumabridge::host::EncodedFramePacket pkt{};
             while (activeEncoder != nullptr && activeEncoder->TryPopEncodedFrame(pkt))
             {
+                ++encoderPipeStats.PacketsPoppedFromEncoder;
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
                 if (lanStreamer.IsRunning())
                 {
@@ -2958,6 +3049,7 @@ wmain(
     lumabridge::host::EncodedFramePacket remainingPkt{};
     while (activeEncoder != nullptr && activeEncoder->TryPopEncodedFrame(remainingPkt))
     {
+        ++encoderPipeStats.PacketsPoppedFromEncoder;
         if (verifyH264Decode)
         {
             const auto enqStatus = asyncH264Worker.Enqueue(std::move(remainingPkt));
@@ -2971,6 +3063,10 @@ wmain(
                     "[LB-HOST] Async H.264 worker post-loop drain enqueue failed (%s).\n",
                     lumabridge::host::H264WorkerEnqueueStatusToString(enqStatus));
             }
+        }
+        else
+        {
+            ++encoderPipeStats.PacketsDiscardedAtShutdown;
         }
     }
     if (verifyH264Decode)
@@ -3073,7 +3169,8 @@ wmain(
         lanProtectedBlankHoldMs,
         hasVideoEncoderSnap ? &videoEncoderSnap : nullptr,
         hasMirrorSnap ? &mirrorSnap : nullptr,
-        lanSnap.Active ? &lanSnap : nullptr);
+        lanSnap.Active ? &lanSnap : nullptr,
+        hasVideoEncoderSnap ? &encoderPipeStats : nullptr);
 
     std::printf(
         "[LB-HOST] Summary: hr=0x%08lX exit=%s normal=%u healthy=%u qpcOk=%u durOk=%u session=%llu serverPid=%u connects=%llu reconnects=%llu "
@@ -3219,21 +3316,38 @@ wmain(
     if (hasMirrorSnap)
     {
         std::printf(
-            "[LB-HOST] MirrorPacer: targetFps=%u acquired=%llu selected=%llu skipped=%llu blankDiscard=%llu shutdownDiscard=%llu\n",
+            "[LB-HOST] MirrorPacer: targetFps=%u acquired=%llu selected=%llu skipped=%llu blankDiscard=%llu shutdownDiscard=%llu cursorSkip=%llu nonVisSkip=%llu fmtConv=%llu\n",
             mirrorSnap.TargetFps,
             static_cast<unsigned long long>(mirrorSnap.FramesAcquired),
             static_cast<unsigned long long>(mirrorSnap.FramesSelectedForEncode),
             static_cast<unsigned long long>(mirrorSnap.FramesSkippedByPacer),
             static_cast<unsigned long long>(mirrorSnap.FramesDiscardedForBlankHold),
-            static_cast<unsigned long long>(mirrorSnap.FramesDiscardedAtShutdown));
+            static_cast<unsigned long long>(mirrorSnap.FramesDiscardedAtShutdown),
+            static_cast<unsigned long long>(mirrorSnap.CursorOnlyUpdatesSkipped),
+            static_cast<unsigned long long>(mirrorSnap.NonVisualAcquiresSkipped),
+            static_cast<unsigned long long>(mirrorSnap.FormatConversionsPerformed));
+    }
+
+    if (hasVideoEncoderSnap)
+    {
+        std::printf(
+            "[LB-HOST] EncoderPipe: attempted=%llu ok=%llu fail=%llu lastFailHr=0x%08lX popped=%llu blankDrop=%llu shutDrop=%llu pending=%llu\n",
+            static_cast<unsigned long long>(encoderPipeStats.EncodeCallsAttempted),
+            static_cast<unsigned long long>(encoderPipeStats.EncodeCallsSucceeded),
+            static_cast<unsigned long long>(encoderPipeStats.EncodeCallsFailed),
+            static_cast<unsigned long>(encoderPipeStats.EncodeFailedLastHResult),
+            static_cast<unsigned long long>(encoderPipeStats.PacketsPoppedFromEncoder),
+            static_cast<unsigned long long>(encoderPipeStats.PacketsDiscardedPostEncodeBlankWait),
+            static_cast<unsigned long long>(encoderPipeStats.PacketsDiscardedAtShutdown),
+            static_cast<unsigned long long>(videoEncoderSnap.EncodedQueueDepth));
     }
 
     if (lanSnap.Active)
     {
         std::printf(
-            "[LB-HOST] LanTx: submitted=%llu transmitted=%llu backpressureDrops=%llu submitErr=%llu remoteIdr=%llu dynBr=%llu blanks=%llu coreSent=%llu coreDelivered=%llu coreDropped=%llu coreIdr=%llu\n",
+            "[LB-HOST] LanTx: submitted=%llu acceptedByTransport=%llu backpressureDrops=%llu submitErr=%llu remoteIdr=%llu dynBr=%llu blanks=%llu coreSent=%llu coreDelivered=%llu coreDropped=%llu coreIdr=%llu\n",
             static_cast<unsigned long long>(lanSnap.PacketsSubmittedToTransport),
-            static_cast<unsigned long long>(lanSnap.FramesTransmitted),
+            static_cast<unsigned long long>(lanSnap.FramesAcceptedByTransport),
             static_cast<unsigned long long>(lanSnap.TransportBackpressureDrops),
             static_cast<unsigned long long>(lanSnap.TransportSubmitErrors),
             static_cast<unsigned long long>(lanSnap.RemoteForceIdrRequests),

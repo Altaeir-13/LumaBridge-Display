@@ -25,7 +25,9 @@ struct M2LanStreamConfig {
 struct M2LanStreamMetricsSnapshot {
     bool Active{false};
     uint64_t PacketsSubmittedToTransport{0ULL};
-    uint64_t FramesTransmitted{0ULL};
+    /// Packets accepted into the Rust TX scheduler (`lb_node_host_submit_h264 == LB_STATUS_OK`).
+    /// Does not confirm wire transmission; see `CoreFramesSent`, `CoreFramesDelivered`, and `CoreDroppedFrames`.
+    uint64_t FramesAcceptedByTransport{0ULL};
     uint64_t TransportBackpressureDrops{0ULL};
     uint64_t TransportSubmitErrors{0ULL};
     uint64_t RemoteForceIdrRequests{0ULL};
