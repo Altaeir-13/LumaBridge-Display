@@ -22,6 +22,21 @@ struct M2LanStreamConfig {
     bool useSelftestLoopbackApproval{false};
 };
 
+struct M2LanStreamMetricsSnapshot {
+    bool Active{false};
+    uint64_t PacketsSubmittedToTransport{0ULL};
+    uint64_t FramesTransmitted{0ULL};
+    uint64_t TransportBackpressureDrops{0ULL};
+    uint64_t TransportSubmitErrors{0ULL};
+    uint64_t RemoteForceIdrRequests{0ULL};
+    uint64_t DynamicBitrateReconfigurations{0ULL};
+    uint64_t ProtectedBlanksSent{0ULL};
+    uint64_t CoreFramesSent{0ULL};
+    uint64_t CoreFramesDelivered{0ULL};
+    uint64_t CoreDroppedFrames{0ULL};
+    uint64_t CoreIdrRequests{0ULL};
+};
+
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
 
 /// Manages live encrypted LAN streaming (SPAKE2 + mTLS + QUIC/TCP) from Windows Host GPU NVENC
@@ -47,10 +62,12 @@ public:
     void Stop() noexcept;
 
     bool IsRunning() const noexcept;
+    M2LanStreamMetricsSnapshot GetMetricsSnapshot() const noexcept;
 
 private:
     struct Impl;
     Impl* m_impl{nullptr};
+    M2LanStreamMetricsSnapshot m_lastMetrics{};
 };
 
 /// Real GPU D3D11 + RTX NVENC -> QUIC/TLS 1.3 -> MF MFT Decode + Bitrate Reconf + ProtectedBlank loopback test.
@@ -74,6 +91,7 @@ public:
     bool PollSessionClosed() noexcept { return false; }
     void Stop() noexcept {}
     bool IsRunning() const noexcept { return false; }
+    M2LanStreamMetricsSnapshot GetMetricsSnapshot() const noexcept { return {}; }
 };
 
 inline int RunM2NvencLoopbackSelfTest() noexcept { return 1; }

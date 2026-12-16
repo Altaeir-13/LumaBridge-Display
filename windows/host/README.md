@@ -33,6 +33,7 @@ cl /nologo /std:c++17 /W4 /WX /EHsc /O2 /Zi /MD /DNDEBUG /DUNICODE /D_UNICODE /I
 - `--codec <h264|hevc>`: seleciona codec de video (`h264` padrao; `hevc` somente com opt-in explicito)
 - `--source-mode <extend|mirror>`: seleciona extensao virtual via `LumaBridgeIddDriver` (`extend`) ou espelhamento sem driver (`mirror` via DXGI Desktop Duplication / Windows Graphics Capture)
 - `--mirror-monitor <indice>` / `--mirror-window-hwnd <hex>`: seleciona monitor fisico ou janela isolada WGC em `--source-mode mirror`
+- `--mirror-fps <fps>` (ou `--target-fps <fps>`): taxa alvo de transmissao em `--source-mode mirror` (padrao: `60`, intervalo `1..240`), com pacing monotônico pre-encoder em QPC, selecao do quadro mais recente e descarte intencional de excedentes sem sintetizar quadros em desktop estatico (telemetria `CaptureSource` e `LanTransmission` no `--json-summary`)
 - `--nvenc-bitrate-bps <bps>`: bitrate CBR do codificador NVENC (padrao: `15000000`)
 - `--nvenc-gop <frames>`: intervalo de GOP / IDR em frames (padrao: `120`)
 - `--nvenc-force-idr-every <N>`: solicita keyframe IDR explicitamente a cada `N` frames codificados

@@ -1375,6 +1375,12 @@ WindowsMirrorSource::RecreateSession() noexcept
 MirrorFrameResult
 WindowsMirrorSource::AcquireNextFrame() noexcept
 {
+    return AcquireNextFrame(m_config.AcquireTimeoutMs);
+}
+
+MirrorFrameResult
+WindowsMirrorSource::AcquireNextFrame(uint32_t timeoutMsOverride) noexcept
+{
     MirrorFrameResult res{};
     res.SourceMode = CaptureSourceMode::Mirror;
     res.IsRealDesktopExtension = false;
@@ -1406,7 +1412,7 @@ WindowsMirrorSource::AcquireNextFrame() noexcept
     }
 
     MirrorBackendFrame raw{};
-    const HRESULT hr = activeBackend->AcquireNextFrame(m_config.AcquireTimeoutMs, m_config.IncludeCursor, raw);
+    const HRESULT hr = activeBackend->AcquireNextFrame(timeoutMsOverride, m_config.IncludeCursor, raw);
     m_metrics.LastHResult = raw.RawHResult;
 
     res.Status = raw.Status;

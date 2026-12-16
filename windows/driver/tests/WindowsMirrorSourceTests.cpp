@@ -3,6 +3,8 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include "../../host/HostGateEvaluator.h"
+#include "../../host/MirrorFramePacer.h"
 #include "../../host/WindowsMirrorSource.h"
 
 #include <cstdio>
@@ -424,6 +426,189 @@ TestDxgiBackendRejectsWindowCropAndRoutesWindowToWgc()
     return true;
 }
 
+bool
+TestMirrorPacer165HzTo60FpsLatestFrameAndNoDrift()
+{
+    constexpr const char* kTestName = "MirrorPacer165HzTo60FpsLatestFrameAndNoDrift";
+    constexpr uint64_t kQpcFreq = 10000000ULL;
+    MirrorFramePacer<MirrorFrameResult> pacer(60U, kQpcFreq);
+
+    uint64_t emitted = 0ULL;
+    uint64_t prevEmittedSeq = 0ULL;
+    // Simulate 10 seconds of 165 Hz frames (1650 acquired frames)
+    for (uint64_t i = 0ULL; i < 1650ULL; ++i)
+    {
+        const uint64_t nowQpc = (i * kQpcFreq) / 165ULL;
+        MirrorFrameResult pollEmit{};
+        if (pacer.OnTimeoutOrPoll(nowQpc, pollEmit))
+        {
+            ASSERT_TRUE(pollEmit.FrameSequence > prevEmittedSeq);
+            prevEmittedSeq = pollEmit.FrameSequence;
+            ++emitted;
+        }
+        MirrorFrameResult in{};
+        in.Status = MirrorFrameStatus::Acquired;
+        in.FrameSequence = i + 1ULL;
+        in.CaptureQpcTime = nowQpc;
+        MirrorFrameResult out{};
+        if (pacer.OnFrameAcquired(std::move(in), nowQpc, out))
+        {
+            ASSERT_TRUE(out.FrameSequence > prevEmittedSeq);
+            prevEmittedSeq = out.FrameSequence;
+            ++emitted;
+        }
+    }
+    const MirrorPacerMetricsSnapshot snap = pacer.GetMetricsSnapshot();
+    ASSERT_TRUE(snap.TargetFps == 60U);
+    ASSERT_TRUE(snap.FramesSelectedForEncode == emitted);
+    ASSERT_TRUE(emitted >= 599ULL && emitted <= 601ULL);
+    ASSERT_TRUE(snap.FramesSkippedByPacer >= 1048ULL);
+    ASSERT_TRUE((snap.FramesSelectedForEncode + snap.FramesSkippedByPacer + (snap.HasPendingFrame ? 1ULL : 0ULL)) == 1650ULL);
+    return true;
+}
+
+bool
+TestMirrorPacer144HzAnd30HzUnderPacing()
+{
+    constexpr const char* kTestName = "MirrorPacer144HzAnd30HzUnderPacing";
+    constexpr uint64_t kQpcFreq = 10000000ULL;
+
+    MirrorFramePacer<MirrorFrameResult> pacer144(60U, kQpcFreq);
+    uint64_t emitted144 = 0ULL;
+    for (uint64_t i = 0ULL; i < 288ULL; ++i) // 2 seconds at 144 Hz
+    {
+        const uint64_t nowQpc = (i * kQpcFreq) / 144ULL;
+        MirrorFrameResult pollEmit{};
+        if (pacer144.OnTimeoutOrPoll(nowQpc, pollEmit)) { ++emitted144; }
+        MirrorFrameResult in{};
+        in.FrameSequence = i + 1ULL;
+        MirrorFrameResult out{};
+        if (pacer144.OnFrameAcquired(std::move(in), nowQpc, out)) { ++emitted144; }
+    }
+    ASSERT_TRUE(emitted144 >= 119ULL && emitted144 <= 121ULL);
+
+    // 30 Hz source with 60 FPS cap: 0 skipped, 0 synthetic frames
+    MirrorFramePacer<MirrorFrameResult> pacer30(60U, kQpcFreq);
+    uint64_t emitted30 = 0ULL;
+    for (uint64_t i = 0ULL; i < 60ULL; ++i) // 2 seconds at 30 Hz
+    {
+        const uint64_t nowQpc = (i * kQpcFreq) / 30ULL;
+        MirrorFrameResult pollEmit{};
+        ASSERT_TRUE(!pacer30.OnTimeoutOrPoll(nowQpc, pollEmit));
+        MirrorFrameResult in{};
+        in.FrameSequence = i + 1ULL;
+        MirrorFrameResult out{};
+        ASSERT_TRUE(pacer30.OnFrameAcquired(std::move(in), nowQpc, out));
+        ++emitted30;
+    }
+    const MirrorPacerMetricsSnapshot snap30 = pacer30.GetMetricsSnapshot();
+    ASSERT_TRUE(emitted30 == 60ULL);
+    ASSERT_TRUE(snap30.FramesSkippedByPacer == 0ULL);
+    return true;
+}
+
+bool
+TestMirrorPacerStaticIdleNeverSynthesizesAndReanchorsCleanly()
+{
+    constexpr const char* kTestName = "MirrorPacerStaticIdleNeverSynthesizesAndReanchorsCleanly";
+    constexpr uint64_t kQpcFreq = 10000000ULL;
+    MirrorFramePacer<MirrorFrameResult> pacer(60U, kQpcFreq);
+
+    MirrorFrameResult f1{};
+    f1.FrameSequence = 1ULL;
+    MirrorFrameResult out{};
+    ASSERT_TRUE(pacer.OnFrameAcquired(std::move(f1), 1000ULL, out));
+
+    // Static desktop for 5 seconds: polling must never synthesize duplicate frames
+    for (uint64_t ms = 16ULL; ms <= 5000ULL; ms += 16ULL)
+    {
+        MirrorFrameResult pollOut{};
+        ASSERT_TRUE(!pacer.OnTimeoutOrPoll(1000ULL + ms * (kQpcFreq / 1000ULL), pollOut));
+    }
+
+    // Motion resumes at t=5.0s: emits immediately, then enforces 16.6ms pacing without burst
+    const uint64_t resumeQpc = 1000ULL + 5ULL * kQpcFreq;
+    MirrorFrameResult f2{};
+    f2.FrameSequence = 2ULL;
+    ASSERT_TRUE(pacer.OnFrameAcquired(std::move(f2), resumeQpc, out));
+    ASSERT_TRUE(out.FrameSequence == 2ULL);
+
+    MirrorFrameResult f3{};
+    f3.FrameSequence = 3ULL;
+    ASSERT_TRUE(!pacer.OnFrameAcquired(std::move(f3), resumeQpc + (5ULL * kQpcFreq) / 1000ULL, out));
+    ASSERT_TRUE(pacer.ComputeAcquireTimeoutMs(resumeQpc + (5ULL * kQpcFreq) / 1000ULL, 16U) >= 10U);
+    return true;
+}
+
+bool
+TestMirrorPacerBlankAndShutdownReleaseTexturesCleanly()
+{
+    constexpr const char* kTestName = "MirrorPacerBlankAndShutdownReleaseTexturesCleanly";
+    constexpr uint64_t kQpcFreq = 10000000ULL;
+    MirrorFramePacer<MirrorFrameResult> pacer(60U, kQpcFreq);
+
+    MirrorFrameResult f1{};
+    f1.FrameSequence = 1ULL;
+    MirrorFrameResult out{};
+    ASSERT_TRUE(pacer.OnFrameAcquired(std::move(f1), 0ULL, out));
+
+    ComPtr<MockTexture2D> staleTex;
+    staleTex.Attach(new MockTexture2D());
+    MirrorFrameResult f2{};
+    f2.FrameSequence = 2ULL;
+    f2.GpuTexture = staleTex;
+    ASSERT_TRUE(!pacer.OnFrameAcquired(std::move(f2), 50000ULL, out)); // held as pending
+
+    pacer.DiscardPendingForBlankHold();
+    ASSERT_TRUE(pacer.GetMetricsSnapshot().FramesDiscardedForBlankHold == 1ULL);
+    ASSERT_TRUE(!pacer.OnTimeoutOrPoll(300000ULL, out));
+    // Verify ComPtr refcount dropped back to 1 (only local staleTex holds it)
+    ASSERT_TRUE(staleTex->AddRef() == 2U);
+    staleTex->Release();
+
+    MirrorFrameResult f3{};
+    f3.FrameSequence = 3ULL;
+    ASSERT_TRUE(pacer.OnFrameAcquired(std::move(f3), 400000ULL, out));
+    MirrorFrameResult f4{};
+    f4.FrameSequence = 4ULL;
+    ASSERT_TRUE(!pacer.OnFrameAcquired(std::move(f4), 450000ULL, out));
+    pacer.FlushPendingAtShutdown();
+    ASSERT_TRUE(pacer.GetMetricsSnapshot().FramesDiscardedAtShutdown == 1ULL);
+    return true;
+}
+
+bool
+TestMirrorPacerGateEvaluationPreservesEncodeRatio()
+{
+    constexpr const char* kTestName = "MirrorPacerGateEvaluationPreservesEncodeRatio";
+    HostConsumerConfig cfg{};
+    cfg.MinFrames = 1ULL;
+    HostConsumerMetricsSnapshot metrics{};
+    metrics.HostProcessExitedNormally = true;
+    metrics.QpcClockValid = true;
+    metrics.TransportHealthy = true;
+    metrics.FramesReceived = 600ULL;
+    metrics.FramesValid = 600ULL;
+    StimulusMetricsSnapshot stim{};
+    NvencMetricsSnapshot nv{};
+    nv.NvencFramesSubmitted = 600ULL;
+    nv.NvencFramesEncoded = 600ULL;
+    nv.TotalBitstreamBytes = 1000000ULL;
+    H264ValidationSummary h264{};
+    H264WorkerMetricsSnapshot worker{};
+    HostGateConfig gateCfg{};
+    gateCfg.RequireNvenc = true;
+    gateCfg.MinNvencEncodedFrames = 550ULL;
+    gateCfg.MinNvencEncodeRatio = 0.95;
+    gateCfg.MaxNvencDropRatio = 0.05;
+
+    const HostGateEvaluation eval = EvaluateHostGates(
+        cfg, metrics, stim, nv, h264, worker, gateCfg, false, S_OK, S_OK, nullptr);
+    ASSERT_TRUE(eval.NvencOk);
+    ASSERT_TRUE(eval.OverallExitOk);
+    return true;
+}
+
 } // namespace
 
 int
@@ -447,6 +632,11 @@ main()
         {"WindowTargetRespectsInvalidOrProtectedWindowWithProtectedBlank", &TestWindowTargetRespectsInvalidOrProtectedWindowWithProtectedBlank},
         {"IdempotentShutdownAndPostShutdownAcquireRejected", &TestIdempotentShutdownAndPostShutdownAcquireRejected},
         {"DxgiBackendRejectsWindowCropAndRoutesWindowToWgc", &TestDxgiBackendRejectsWindowCropAndRoutesWindowToWgc},
+        {"MirrorPacer165HzTo60FpsLatestFrameAndNoDrift", &TestMirrorPacer165HzTo60FpsLatestFrameAndNoDrift},
+        {"MirrorPacer144HzAnd30HzUnderPacing", &TestMirrorPacer144HzAnd30HzUnderPacing},
+        {"MirrorPacerStaticIdleNeverSynthesizesAndReanchorsCleanly", &TestMirrorPacerStaticIdleNeverSynthesizesAndReanchorsCleanly},
+        {"MirrorPacerBlankAndShutdownReleaseTexturesCleanly", &TestMirrorPacerBlankAndShutdownReleaseTexturesCleanly},
+        {"MirrorPacerGateEvaluationPreservesEncodeRatio", &TestMirrorPacerGateEvaluationPreservesEncodeRatio},
     };
 
     int passed = 0;

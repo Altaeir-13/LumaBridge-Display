@@ -3,13 +3,14 @@
 #include "H264BitstreamValidator.h"
 #include "HostGateEvaluator.h"
 #include "HostVideoPipeline.h"
+#include "M2LanStreamer.h"
+#include "MirrorFramePacer.h"
 #include "NvencH264Encoder.h"
 #include "VideoEncoderFactory.h"
 #include "VirtualDisplayStimulus.h"
 #include "WindowsMirrorSource.h"
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
 #include "FfiPocAdapter.h"
-#include "M2LanStreamer.h"
 #endif
 
 #include <objbase.h>
@@ -198,6 +199,7 @@ PrintUsage()
         "  --require-gpu-shared             Require GPU shared texture transport without CPU fallback\n"
         "  --source-mode <extend|mirror>    Capture source mode (default: extend; mirror needs no IddCx driver)\n"
         "  --mirror-monitor <index>         Monitor index for --source-mode mirror (default: 0)\n"
+        "  --mirror-fps <fps>               Target transmit frame rate for --source-mode mirror (default: 60, range 1..240; alias --target-fps)\n"
         "  --mirror-list-monitors           List eligible desktop monitors for mirroring and exit\n"
         "  --mirror-capture-selftest        Verify continuous monitor mirroring + isolated WGC window capture\n"
         "  --mirror-window-hwnd <hex>       Optional HWND target for --source-mode mirror\n"
@@ -632,7 +634,8 @@ WriteJsonSummary(
     uint32_t midSessionProtectedBlankRequestedAtMs,
     uint32_t midSessionProtectedBlankHoldMs,
     const lumabridge::host::VideoEncoderMetricsSnapshot* videoEncoderSnap = nullptr,
-    const lumabridge::host::MirrorSourceMetricsSnapshot* mirrorSnap = nullptr
+    const lumabridge::host::MirrorSourceMetricsSnapshot* mirrorSnap = nullptr,
+    const lumabridge::host::M2LanStreamMetricsSnapshot* lanSnap = nullptr
     )
 {
     if (jsonPath.empty())
@@ -1077,6 +1080,11 @@ WriteJsonSummary(
             << "    \"Height\": " << mirrorSnap->Height << ",\n"
             << "    \"RotationDeg\": " << mirrorSnap->RotationDeg << ",\n"
             << "    \"FramesAcquired\": " << mirrorSnap->FramesAcquired << ",\n"
+            << "    \"TargetFps\": " << mirrorSnap->TargetFps << ",\n"
+            << "    \"FramesSelectedForEncode\": " << mirrorSnap->FramesSelectedForEncode << ",\n"
+            << "    \"FramesSkippedByPacer\": " << mirrorSnap->FramesSkippedByPacer << ",\n"
+            << "    \"FramesDiscardedForBlankHold\": " << mirrorSnap->FramesDiscardedForBlankHold << ",\n"
+            << "    \"FramesDiscardedAtShutdown\": " << mirrorSnap->FramesDiscardedAtShutdown << ",\n"
             << "    \"ProtectedBlanksTriggered\": " << mirrorSnap->ProtectedBlanksTriggered << ",\n"
             << "    \"SessionRecreations\": " << mirrorSnap->SessionRecreations << ",\n"
             << "    \"ResolutionOrRotationChanges\": " << mirrorSnap->ResolutionOrRotationChanges << "\n"
@@ -1087,6 +1095,22 @@ WriteJsonSummary(
         out << "  \"CaptureSource\": {\n"
             << "    \"Mode\": \"Extend\",\n"
             << "    \"IsRealDesktopExtension\": true\n"
+            << "  },\n";
+    }
+    if (lanSnap != nullptr && lanSnap->Active)
+    {
+        out << "  \"LanTransmission\": {\n"
+            << "    \"PacketsSubmittedToTransport\": " << lanSnap->PacketsSubmittedToTransport << ",\n"
+            << "    \"FramesTransmitted\": " << lanSnap->FramesTransmitted << ",\n"
+            << "    \"TransportBackpressureDrops\": " << lanSnap->TransportBackpressureDrops << ",\n"
+            << "    \"TransportSubmitErrors\": " << lanSnap->TransportSubmitErrors << ",\n"
+            << "    \"RemoteForceIdrRequests\": " << lanSnap->RemoteForceIdrRequests << ",\n"
+            << "    \"DynamicBitrateReconfigurations\": " << lanSnap->DynamicBitrateReconfigurations << ",\n"
+            << "    \"ProtectedBlanksSent\": " << lanSnap->ProtectedBlanksSent << ",\n"
+            << "    \"CoreFramesSent\": " << lanSnap->CoreFramesSent << ",\n"
+            << "    \"CoreFramesDelivered\": " << lanSnap->CoreFramesDelivered << ",\n"
+            << "    \"CoreDroppedFrames\": " << lanSnap->CoreDroppedFrames << ",\n"
+            << "    \"CoreIdrRequests\": " << lanSnap->CoreIdrRequests << "\n"
             << "  },\n";
     }
     out << "  \"SummaryComplete\": true\n"
@@ -1115,6 +1139,7 @@ wmain(
     bool requireGpuShared = false;
     lumabridge::host::CaptureSourceMode sourceMode = lumabridge::host::CaptureSourceMode::Extend;
     lumabridge::host::MirrorSourceConfig mirrorConfig{};
+    uint32_t mirrorTargetFps = 60U;
     bool mirrorListMonitors = false;
     bool mirrorCaptureSelftest = false;
     bool enableNvenc = false;
@@ -1300,6 +1325,16 @@ wmain(
                 return EXIT_FAILURE;
             }
             mirrorConfig.MonitorIndex = static_cast<uint32_t>(val);
+        }
+        else if ((arg == L"--mirror-fps" || arg == L"--target-fps") && (i + 1) < argc)
+        {
+            uint64_t val = 0ULL;
+            if (!ParseUnsigned64(argv[++i], val) || val == 0ULL || val > 240ULL)
+            {
+                std::fprintf(stderr, "Invalid --mirror-fps value (expected 1..240).\n");
+                return EXIT_FAILURE;
+            }
+            mirrorTargetFps = static_cast<uint32_t>(val);
         }
         else if (arg == L"--mirror-list-monitors")
         {
@@ -2185,7 +2220,8 @@ wmain(
         lanConfig.opAddr = lanRemoteIp + ":" + std::to_string(effectiveOpPort);
         lanConfig.width = static_cast<uint16_t>((prewarmWidth > 0U) ? prewarmWidth : 1920U);
         lanConfig.height = static_cast<uint16_t>((prewarmHeight > 0U) ? prewarmHeight : 1080U);
-        lanConfig.fps = static_cast<uint16_t>(stimulusFps);
+        lanConfig.fps = static_cast<uint16_t>(
+            (sourceMode == lumabridge::host::CaptureSourceMode::Mirror) ? mirrorTargetFps : stimulusFps);
         lanConfig.initialBitrateBps = nvencBitrateBps;
         const bool startedLan = lanStreamer.Start(lanConfig);
         scrubPin();
@@ -2206,9 +2242,9 @@ wmain(
     const ProcessResourceSample hostStartSample = SampleProcessResources(GetCurrentProcessId(), consumer.GetD3d11Device());
     ProcessResourceSample serverStartSample{};
     bool serverBaselineCaptured = false;
+    bool midSessionBlankHoldActive = false;
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
     bool midSessionBlankSent = false;
-    bool midSessionBlankHoldActive = false;
     bool midSessionBlankWaitingForIdr = false;
     uint64_t midSessionBlankReleaseQpc = 0ULL;
 #endif
@@ -2234,12 +2270,142 @@ wmain(
         {
             const uint64_t mirrorStartQpc = QueryHostQpcNow();
             const uint64_t qpcFreqSafe = (hostQpcFreq > 0ULL) ? hostQpcFreq : 10000000ULL;
+            lumabridge::host::MirrorFramePacer<lumabridge::host::MirrorFrameResult> pacer(
+                mirrorTargetFps,
+                qpcFreqSafe);
             bool mirrorBlankActive = false;
             uint64_t framesCaptured = 0ULL;
+            uint64_t framesPacedEmitted = 0ULL;
+
+            auto dispatchPacedFrame = [&](const lumabridge::host::MirrorFrameResult& pacedFrame) {
+                ++framesPacedEmitted;
+                ID3D11Device* mDev = mirrorSource.GetD3d11Device();
+                ID3D11DeviceContext* mCtx = mirrorSource.GetD3d11Context();
+                if (!(enableNvenc && mDev != nullptr && mCtx != nullptr))
+                {
+                    return;
+                }
+                if (!nvencInitialized || nvencBoundDevice != mDev ||
+                    nvencWidth != pacedFrame.Width || nvencHeight != pacedFrame.Height)
+                {
+                    if (!useMultiGpuPath)
+                    {
+                        lumabridge::host::NvencEncoderConfig nvCfg{};
+                        nvCfg.Width = pacedFrame.Width;
+                        nvCfg.Height = pacedFrame.Height;
+                        nvCfg.TargetFps = mirrorTargetFps;
+                        nvCfg.BitrateBps = nvencBitrateBps;
+                        nvCfg.MaxBitrateBps = (std::max)(nvencBitrateBps, nvencBitrateBps + nvencBitrateBps / 3U);
+                        nvCfg.GopLength = nvencGopLength;
+                        nvCfg.LowLatencyTuning = true;
+                        nvCfg.RepeatSpsPpsEveryIdr = true;
+                        nvCfg.ColorMode = nvencColorMode;
+                        nvencLastHr = (!nvencInitialized || nvencBoundDevice != mDev)
+                            ? nvencEncoder.Initialize(mDev, mCtx, nvCfg)
+                            : nvencEncoder.ReconstructSession(mDev, mCtx, &nvCfg);
+                        nvencAdapter.SetAdapterIdentityFromDevice(mDev);
+                        activeEncoder = &nvencAdapter;
+                        nvencInitialized = SUCCEEDED(nvencLastHr);
+                        nvencInitFatal = FAILED(nvencLastHr);
+                    }
+                    else
+                    {
+                        lumabridge::host::VideoEncoderConfig veCfg{};
+                        veCfg.Width = pacedFrame.Width;
+                        veCfg.Height = pacedFrame.Height;
+                        veCfg.TargetFps = mirrorTargetFps;
+                        veCfg.BitrateBps = nvencBitrateBps;
+                        veCfg.MaxBitrateBps = (std::max)(nvencBitrateBps, nvencBitrateBps + nvencBitrateBps / 3U);
+                        veCfg.GopLength = nvencGopLength;
+                        veCfg.Codec = requestedCodec;
+                        veCfg.RequestedBackend = requestedEncoderBackend;
+                        veCfg.FallbackPolicy = encoderFallbackPolicy;
+                        veCfg.LowLatencyTuning = true;
+                        veCfg.RepeatSpsPpsEveryIdr = true;
+                        veCfg.ColorMode = nvencColorMode;
+                        if (multiGpuEncoder != nullptr)
+                        {
+                            multiGpuEncoder->Shutdown();
+                            multiGpuEncoder.reset();
+                        }
+                        multiGpuEncoder = lumabridge::host::CreateAndInitializeVideoEncoder(
+                            mDev,
+                            mCtx,
+                            veCfg,
+                            nullptr,
+                            &nvencLastHr);
+                        activeEncoder = multiGpuEncoder.get();
+                        nvencInitialized = (multiGpuEncoder != nullptr);
+                        nvencInitFatal = !nvencInitialized;
+                    }
+                    nvencBoundDevice = mDev;
+                    nvencWidth = pacedFrame.Width;
+                    nvencHeight = pacedFrame.Height;
+                }
+                if (nvencInitialized && activeEncoder != nullptr)
+                {
+                    if (SUCCEEDED(activeEncoder->EncodeGpuTexture(
+                            pacedFrame.GpuTexture.Get(),
+                            pacedFrame.FrameSequence,
+                            static_cast<uint32_t>(pacedFrame.FrameSequence),
+                            pacedFrame.CaptureQpcTime,
+                            pacedFrame.CaptureQpcTime,
+                            pacedFrame.QpcFrequency)))
+                    {
+                        lumabridge::host::EncodedFramePacket pkt{};
+                        while (activeEncoder->TryPopEncodedFrame(pkt))
+                        {
+#ifdef LUMABRIDGE_ENABLE_FFI_POC
+                            if (lanStreamer.IsRunning())
+                            {
+                                bool skipSubmitForBlankHold = false;
+                                if (midSessionBlankWaitingForIdr)
+                                {
+                                    if (pkt.IsKeyFrame)
+                                    {
+                                        midSessionBlankWaitingForIdr = false;
+                                    }
+                                    else
+                                    {
+                                        skipSubmitForBlankHold = true;
+                                    }
+                                }
+                                if (!skipSubmitForBlankHold)
+                                {
+                                    bool remoteForceIdr = false;
+                                    uint32_t newBitrateBps = 0U;
+                                    bool remoteClosed = false;
+                                    (void)lanStreamer.SubmitEncodedPacket(
+                                        pkt, hostQpcFreq, lanStartQpc,
+                                        &remoteForceIdr, &newBitrateBps, &remoteClosed);
+                                    if (remoteForceIdr)
+                                    {
+                                        activeEncoder->RequestForceIdr();
+                                    }
+                                    if (newBitrateBps >= 1000000U)
+                                    {
+                                        (void)activeEncoder->SetTargetBitrateBps(newBitrateBps);
+                                    }
+                                    if (remoteClosed)
+                                    {
+                                        (void)SetEvent(stopEvent);
+                                    }
+                                }
+                            }
+#endif
+                            if (verifyH264Decode)
+                            {
+                                (void)asyncH264Worker.Enqueue(std::move(pkt));
+                            }
+                        }
+                    }
+                }
+            };
 
             while (WaitForSingleObject(stopEvent, 0U) != WAIT_OBJECT_0)
             {
-                if (config.MaxFrames > 0ULL && framesCaptured >= config.MaxFrames)
+                const uint64_t loopProgressCount = enableNvenc ? framesPacedEmitted : framesCaptured;
+                if (config.MaxFrames > 0ULL && loopProgressCount >= config.MaxFrames)
                 {
                     break;
                 }
@@ -2254,46 +2420,67 @@ wmain(
                 }
 
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
-                if (lanStreamer.IsRunning() &&
-                    lanProtectedBlankAtMs > 0U &&
-                    !midSessionBlankSent)
+                if (lanStreamer.IsRunning())
                 {
                     const uint64_t nowQpc = QueryHostQpcNow();
-                    const uint64_t elapsedMs =
-                        (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000ULL) / qpcFreqSafe) : 0ULL;
-                    const uint64_t nowUs =
-                        (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000000ULL) / qpcFreqSafe) : 0ULL;
-                    if (elapsedMs >= static_cast<uint64_t>(lanProtectedBlankAtMs))
+                    if (lanProtectedBlankAtMs > 0U && !midSessionBlankSent)
                     {
-                        if (lanStreamer.SendProtectedBlank(nowUs))
+                        const uint64_t elapsedMs =
+                            (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000ULL) / qpcFreqSafe) : 0ULL;
+                        const uint64_t nowUs =
+                            (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000000ULL) / qpcFreqSafe) : 0ULL;
+                        if (elapsedMs >= static_cast<uint64_t>(lanProtectedBlankAtMs))
                         {
-                            ++midSessionProtectedBlanksSent;
-                            midSessionBlankSent = true;
-                            midSessionBlankHoldActive = true;
-                            midSessionBlankReleaseQpc =
-                                nowQpc + ((static_cast<uint64_t>(lanProtectedBlankHoldMs) * qpcFreqSafe) / 1000ULL);
-                            if (activeEncoder != nullptr)
+                            if (lanStreamer.SendProtectedBlank(nowUs))
                             {
-                                lumabridge::host::EncodedFramePacket discardPkt{};
-                                while (activeEncoder->TryPopEncodedFrame(discardPkt)) {}
-                                activeEncoder->RequestForceIdr();
+                                ++midSessionProtectedBlanksSent;
+                                midSessionBlankSent = true;
+                                midSessionBlankHoldActive = true;
+                                midSessionBlankReleaseQpc =
+                                    nowQpc + ((static_cast<uint64_t>(lanProtectedBlankHoldMs) * qpcFreqSafe) / 1000ULL);
+                                pacer.DiscardPendingForBlankHold();
+                                if (activeEncoder != nullptr)
+                                {
+                                    lumabridge::host::EncodedFramePacket discardPkt{};
+                                    while (activeEncoder->TryPopEncodedFrame(discardPkt)) {}
+                                    activeEncoder->RequestForceIdr();
+                                }
+                                std::printf(
+                                    "[LB-HOST] Mid-session ProtectedBlank sent at %llums, holding video for %ums\n",
+                                    static_cast<unsigned long long>(elapsedMs),
+                                    lanProtectedBlankHoldMs);
                             }
-                            std::printf(
-                                "[LB-HOST] Mid-session ProtectedBlank sent at %llums, holding video for %ums\n",
-                                static_cast<unsigned long long>(elapsedMs),
-                                lanProtectedBlankHoldMs);
+                        }
+                    }
+                    if (midSessionBlankHoldActive && nowQpc >= midSessionBlankReleaseQpc)
+                    {
+                        midSessionBlankHoldActive = false;
+                        midSessionBlankWaitingForIdr = true;
+                        if (activeEncoder != nullptr)
+                        {
+                            activeEncoder->RequestForceIdr();
                         }
                     }
                 }
 #endif
 
-                const lumabridge::host::MirrorFrameResult frame = mirrorSource.AcquireNextFrame();
+                const uint32_t acquireTimeoutMs = pacer.ComputeAcquireTimeoutMs(QueryHostQpcNow(), 16U);
+                lumabridge::host::MirrorFrameResult frame = mirrorSource.AcquireNextFrame(acquireTimeoutMs);
                 if (frame.Status == lumabridge::host::MirrorFrameStatus::TimeoutNoNewFrame)
                 {
+                    if (!mirrorBlankActive && !midSessionBlankHoldActive)
+                    {
+                        lumabridge::host::MirrorFrameResult timedOutEmit{};
+                        if (pacer.OnTimeoutOrPoll(QueryHostQpcNow(), timedOutEmit))
+                        {
+                            dispatchPacedFrame(timedOutEmit);
+                        }
+                    }
                     continue;
                 }
                 if (frame.Status == lumabridge::host::MirrorFrameStatus::ProtectedBlankRequired)
                 {
+                    pacer.DiscardPendingForBlankHold();
                     if (!mirrorBlankActive)
                     {
                         mirrorBlankActive = true;
@@ -2318,6 +2505,7 @@ wmain(
                 if (frame.Status == lumabridge::host::MirrorFrameStatus::ModeOrTopologyChanged ||
                     frame.Status == lumabridge::host::MirrorFrameStatus::DeviceLost)
                 {
+                    pacer.DiscardPendingForBlankHold();
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
                     if (lanStreamer.IsRunning())
                     {
@@ -2348,170 +2536,36 @@ wmain(
                 mirrorBlankActive = false;
                 ++framesCaptured;
 
-                ID3D11Device* mDev = mirrorSource.GetD3d11Device();
-                ID3D11DeviceContext* mCtx = mirrorSource.GetD3d11Context();
-                if (enableNvenc && mDev != nullptr && mCtx != nullptr)
-                {
-                    if (!nvencInitialized || nvencBoundDevice != mDev ||
-                        nvencWidth != frame.Width || nvencHeight != frame.Height)
-                    {
-                        if (!useMultiGpuPath)
-                        {
-                            lumabridge::host::NvencEncoderConfig nvCfg{};
-                            nvCfg.Width = frame.Width;
-                            nvCfg.Height = frame.Height;
-                            nvCfg.TargetFps = stimulusFps;
-                            nvCfg.BitrateBps = nvencBitrateBps;
-                            nvCfg.MaxBitrateBps = (std::max)(nvencBitrateBps, nvencBitrateBps + nvencBitrateBps / 3U);
-                            nvCfg.GopLength = nvencGopLength;
-                            nvCfg.LowLatencyTuning = true;
-                            nvCfg.RepeatSpsPpsEveryIdr = true;
-                            nvCfg.ColorMode = nvencColorMode;
-                            nvencLastHr = (!nvencInitialized || nvencBoundDevice != mDev)
-                                ? nvencEncoder.Initialize(mDev, mCtx, nvCfg)
-                                : nvencEncoder.ReconstructSession(mDev, mCtx, &nvCfg);
-                            nvencAdapter.SetAdapterIdentityFromDevice(mDev);
-                            activeEncoder = &nvencAdapter;
-                            nvencInitialized = SUCCEEDED(nvencLastHr);
-                            nvencInitFatal = FAILED(nvencLastHr);
-                        }
-                        else
-                        {
-                            lumabridge::host::VideoEncoderConfig veCfg{};
-                            veCfg.Width = frame.Width;
-                            veCfg.Height = frame.Height;
-                            veCfg.TargetFps = stimulusFps;
-                            veCfg.BitrateBps = nvencBitrateBps;
-                            veCfg.MaxBitrateBps = (std::max)(nvencBitrateBps, nvencBitrateBps + nvencBitrateBps / 3U);
-                            veCfg.GopLength = nvencGopLength;
-                            veCfg.Codec = requestedCodec;
-                            veCfg.RequestedBackend = requestedEncoderBackend;
-                            veCfg.FallbackPolicy = encoderFallbackPolicy;
-                            veCfg.LowLatencyTuning = true;
-                            veCfg.RepeatSpsPpsEveryIdr = true;
-                            veCfg.ColorMode = nvencColorMode;
-                            if (multiGpuEncoder != nullptr)
-                            {
-                                multiGpuEncoder->Shutdown();
-                                multiGpuEncoder.reset();
-                            }
-                            multiGpuEncoder = lumabridge::host::CreateAndInitializeVideoEncoder(
-                                mDev,
-                                mCtx,
-                                veCfg,
-                                nullptr,
-                                &nvencLastHr);
-                            activeEncoder = multiGpuEncoder.get();
-                            nvencInitialized = (multiGpuEncoder != nullptr);
-                            nvencInitFatal = !nvencInitialized;
-                        }
-                        nvencBoundDevice = mDev;
-                        nvencWidth = frame.Width;
-                        nvencHeight = frame.Height;
-                    }
-                    if (nvencInitialized && activeEncoder != nullptr)
-                    {
-                        if (SUCCEEDED(activeEncoder->EncodeGpuTexture(
-                                frame.GpuTexture.Get(),
-                                frame.FrameSequence,
-                                static_cast<uint32_t>(frame.FrameSequence),
-                                frame.CaptureQpcTime,
-                                frame.CaptureQpcTime,
-                                frame.QpcFrequency)))
-                        {
-                            lumabridge::host::EncodedFramePacket pkt{};
-                            while (activeEncoder->TryPopEncodedFrame(pkt))
-                            {
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
-                                if (lanStreamer.IsRunning())
-                                {
-                                    const uint64_t nowQpc = QueryHostQpcNow();
-                                    const uint64_t elapsedMs =
-                                        (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000ULL) / qpcFreqSafe) : 0ULL;
-                                    const uint64_t nowUs =
-                                        (nowQpc >= lanStartQpc) ? (((nowQpc - lanStartQpc) * 1000000ULL) / qpcFreqSafe) : 0ULL;
-
-                                    if (lanProtectedBlankAtMs > 0U &&
-                                        !midSessionBlankSent &&
-                                        elapsedMs >= static_cast<uint64_t>(lanProtectedBlankAtMs))
-                                    {
-                                        if (lanStreamer.SendProtectedBlank(nowUs))
-                                        {
-                                            ++midSessionProtectedBlanksSent;
-                                            midSessionBlankSent = true;
-                                            midSessionBlankHoldActive = true;
-                                            midSessionBlankReleaseQpc =
-                                                nowQpc + ((static_cast<uint64_t>(lanProtectedBlankHoldMs) * qpcFreqSafe) / 1000ULL);
-                                            std::printf(
-                                                "[LB-HOST] Mid-session ProtectedBlank sent at %llums, holding video for %ums\n",
-                                                static_cast<unsigned long long>(elapsedMs),
-                                                lanProtectedBlankHoldMs);
-                                        }
-                                    }
-
-                                    bool skipSubmitForBlankHold = false;
-                                    if (midSessionBlankHoldActive)
-                                    {
-                                        if (nowQpc < midSessionBlankReleaseQpc)
-                                        {
-                                            skipSubmitForBlankHold = true;
-                                        }
-                                        else
-                                        {
-                                            midSessionBlankHoldActive = false;
-                                            midSessionBlankWaitingForIdr = true;
-                                            activeEncoder->RequestForceIdr();
-                                        }
-                                    }
-
-                                    if (!skipSubmitForBlankHold && midSessionBlankWaitingForIdr)
-                                    {
-                                        if (pkt.IsKeyFrame)
-                                        {
-                                            midSessionBlankWaitingForIdr = false;
-                                        }
-                                        else
-                                        {
-                                            skipSubmitForBlankHold = true;
-                                        }
-                                    }
-
-                                    if (!skipSubmitForBlankHold)
-                                    {
-                                        bool remoteForceIdr = false;
-                                        uint32_t newBitrateBps = 0U;
-                                        bool remoteClosed = false;
-                                        (void)lanStreamer.SubmitEncodedPacket(
-                                            pkt, hostQpcFreq, lanStartQpc,
-                                            &remoteForceIdr, &newBitrateBps, &remoteClosed);
-                                        if (remoteForceIdr)
-                                        {
-                                            activeEncoder->RequestForceIdr();
-                                        }
-                                        if (newBitrateBps >= 1000000U)
-                                        {
-                                            (void)activeEncoder->SetTargetBitrateBps(newBitrateBps);
-                                        }
-                                        if (remoteClosed)
-                                        {
-                                            (void)SetEvent(stopEvent);
-                                        }
-                                    }
-                                }
+                if (midSessionBlankHoldActive)
+                {
+                    pacer.DiscardPendingForBlankHold();
+                    pacer.RecordDiscardedForBlankHold();
+                    continue;
+                }
 #endif
-                                if (verifyH264Decode)
-                                {
-                                    (void)asyncH264Worker.Enqueue(std::move(pkt));
-                                }
-                            }
-                        }
-                    }
+                lumabridge::host::MirrorFrameResult emitFrame{};
+                if (pacer.OnFrameAcquired(std::move(frame), frame.CaptureQpcTime, emitFrame))
+                {
+                    dispatchPacedFrame(emitFrame);
                 }
             }
+            pacer.FlushPendingAtShutdown();
+            const lumabridge::host::MirrorPacerMetricsSnapshot pacerSnap = pacer.GetMetricsSnapshot();
+            metrics = mirrorSource.GetMetricsSnapshot();
+            mirrorSnap = mirrorSource.GetMirrorMetricsSnapshot();
+            mirrorSnap.TargetFps = pacerSnap.TargetFps;
+            mirrorSnap.FramesSelectedForEncode = pacerSnap.FramesSelectedForEncode;
+            mirrorSnap.FramesSkippedByPacer = pacerSnap.FramesSkippedByPacer;
+            mirrorSnap.FramesDiscardedForBlankHold = pacerSnap.FramesDiscardedForBlankHold;
+            mirrorSnap.FramesDiscardedAtShutdown = pacerSnap.FramesDiscardedAtShutdown;
+            hasMirrorSnap = true;
+            if (enableNvenc)
+            {
+                metrics.FramesReceived = mirrorSnap.FramesSelectedForEncode;
+                metrics.FramesValid = mirrorSnap.FramesSelectedForEncode;
+            }
         }
-        metrics = mirrorSource.GetMetricsSnapshot();
-        mirrorSnap = mirrorSource.GetMirrorMetricsSnapshot();
-        hasMirrorSnap = true;
         if (mirrorSnap.Width > 0U && mirrorSnap.Height > 0U)
         {
             metrics.LastFrameWidth = mirrorSnap.Width;
@@ -2957,6 +3011,7 @@ wmain(
     }
     nvencEncoder.Shutdown();
     mirrorSource.Shutdown();
+    lumabridge::host::M2LanStreamMetricsSnapshot lanSnap{};
 #ifdef LUMABRIDGE_ENABLE_FFI_POC
     if (lanStreamer.IsRunning())
     {
@@ -2965,6 +3020,7 @@ wmain(
         (void)lanStreamer.SendProtectedBlank(endBlankUs);
         lanStreamer.Stop();
     }
+    lanSnap = lanStreamer.GetMetricsSnapshot();
 #endif
     (void)lanStartQpc;
 
@@ -2999,7 +3055,8 @@ wmain(
         lanProtectedBlankAtMs,
         lanProtectedBlankHoldMs,
         hasVideoEncoderSnap ? &videoEncoderSnap : nullptr,
-        hasMirrorSnap ? &mirrorSnap : nullptr);
+        hasMirrorSnap ? &mirrorSnap : nullptr,
+        lanSnap.Active ? &lanSnap : nullptr);
 
     std::printf(
         "[LB-HOST] Summary: hr=0x%08lX exit=%s normal=%u healthy=%u qpcOk=%u durOk=%u session=%llu serverPid=%u connects=%llu reconnects=%llu "
@@ -3140,6 +3197,35 @@ wmain(
             static_cast<double>(serverResReport.WorkingSetBytes) / (1024.0 * 1024.0),
             static_cast<double>(serverResReport.WorkingSetDeltaBytes) / (1024.0 * 1024.0),
             serverResReport.CpuUsagePercent);
+    }
+
+    if (hasMirrorSnap)
+    {
+        std::printf(
+            "[LB-HOST] MirrorPacer: targetFps=%u acquired=%llu selected=%llu skipped=%llu blankDiscard=%llu shutdownDiscard=%llu\n",
+            mirrorSnap.TargetFps,
+            static_cast<unsigned long long>(mirrorSnap.FramesAcquired),
+            static_cast<unsigned long long>(mirrorSnap.FramesSelectedForEncode),
+            static_cast<unsigned long long>(mirrorSnap.FramesSkippedByPacer),
+            static_cast<unsigned long long>(mirrorSnap.FramesDiscardedForBlankHold),
+            static_cast<unsigned long long>(mirrorSnap.FramesDiscardedAtShutdown));
+    }
+
+    if (lanSnap.Active)
+    {
+        std::printf(
+            "[LB-HOST] LanTx: submitted=%llu transmitted=%llu backpressureDrops=%llu submitErr=%llu remoteIdr=%llu dynBr=%llu blanks=%llu coreSent=%llu coreDelivered=%llu coreDropped=%llu coreIdr=%llu\n",
+            static_cast<unsigned long long>(lanSnap.PacketsSubmittedToTransport),
+            static_cast<unsigned long long>(lanSnap.FramesTransmitted),
+            static_cast<unsigned long long>(lanSnap.TransportBackpressureDrops),
+            static_cast<unsigned long long>(lanSnap.TransportSubmitErrors),
+            static_cast<unsigned long long>(lanSnap.RemoteForceIdrRequests),
+            static_cast<unsigned long long>(lanSnap.DynamicBitrateReconfigurations),
+            static_cast<unsigned long long>(lanSnap.ProtectedBlanksSent),
+            static_cast<unsigned long long>(lanSnap.CoreFramesSent),
+            static_cast<unsigned long long>(lanSnap.CoreFramesDelivered),
+            static_cast<unsigned long long>(lanSnap.CoreDroppedFrames),
+            static_cast<unsigned long long>(lanSnap.CoreIdrRequests));
     }
 
     if (stimSnap.Requested)

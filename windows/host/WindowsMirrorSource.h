@@ -135,6 +135,11 @@ struct MirrorSourceMetricsSnapshot
     uint64_t ResolutionOrRotationChanges{0ULL};
     uint64_t HotplugEvents{0ULL};
     uint64_t DeviceLostEvents{0ULL};
+    uint32_t TargetFps{60U};
+    uint64_t FramesSelectedForEncode{0ULL};
+    uint64_t FramesSkippedByPacer{0ULL};
+    uint64_t FramesDiscardedForBlankHold{0ULL};
+    uint64_t FramesDiscardedAtShutdown{0ULL};
     HRESULT LastHResult{S_OK};
 };
 
@@ -279,6 +284,7 @@ public:
     HRESULT Initialize(const MirrorSourceConfig& config) noexcept;
     HRESULT RecreateSession() noexcept;
     MirrorFrameResult AcquireNextFrame() noexcept;
+    MirrorFrameResult AcquireNextFrame(uint32_t timeoutMsOverride) noexcept;
     void Shutdown() noexcept;
 
     ID3D11Device* GetD3d11Device() const noexcept;
