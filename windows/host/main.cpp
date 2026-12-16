@@ -2344,13 +2344,30 @@ wmain(
                 }
                 if (nvencInitialized && activeEncoder != nullptr)
                 {
-                    if (SUCCEEDED(activeEncoder->EncodeGpuTexture(
-                            pacedFrame.GpuTexture.Get(),
-                            pacedFrame.FrameSequence,
-                            static_cast<uint32_t>(pacedFrame.FrameSequence),
-                            pacedFrame.CaptureQpcTime,
-                            pacedFrame.CaptureQpcTime,
-                            pacedFrame.QpcFrequency)))
+                    const HRESULT encHr = activeEncoder->EncodeGpuTexture(
+                        pacedFrame.GpuTexture.Get(),
+                        pacedFrame.FrameSequence,
+                        static_cast<uint32_t>(pacedFrame.FrameSequence),
+                        pacedFrame.CaptureQpcTime,
+                        pacedFrame.CaptureQpcTime,
+                        pacedFrame.QpcFrequency);
+                    if (FAILED(encHr))
+                    {
+                        static uint32_t s_mirrorEncodeErrLogs = 0U;
+                        if (s_mirrorEncodeErrLogs < 5U)
+                        {
+                            ++s_mirrorEncodeErrLogs;
+                            std::fprintf(
+                                stderr,
+                                "[LB-HOST] MIRROR EncodeGpuTexture failed hr=0x%08lX seq=%llu %ux%u tex=%p\n",
+                                static_cast<unsigned long>(encHr),
+                                static_cast<unsigned long long>(pacedFrame.FrameSequence),
+                                pacedFrame.Width,
+                                pacedFrame.Height,
+                                static_cast<const void*>(pacedFrame.GpuTexture.Get()));
+                        }
+                    }
+                    else
                     {
                         lumabridge::host::EncodedFramePacket pkt{};
                         while (activeEncoder->TryPopEncodedFrame(pkt))

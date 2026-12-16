@@ -609,6 +609,42 @@ TestMirrorPacerGateEvaluationPreservesEncodeRatio()
     return true;
 }
 
+bool
+TestTimeoutNoNewFrameDoesNotPoisonHostProcessExitedNormally()
+{
+    constexpr const char* kTestName = "TimeoutNoNewFrameDoesNotPoisonHostProcessExitedNormally";
+    auto mock = std::make_unique<MockDuplicationBackend>();
+    MirrorMonitorDescriptor mon{};
+    mon.Width = 1920U;
+    mon.Height = 1080U;
+    mon.IsPrimary = true;
+    mock->Monitors.push_back(mon);
+
+    MirrorBackendFrame f1{};
+    f1.Status = MirrorFrameStatus::Acquired;
+    f1.Width = 1920U;
+    f1.Height = 1080U;
+    f1.RawHResult = S_OK;
+    f1.GpuTexture.Attach(new MockTexture2D());
+    mock->QueuedFrames.push_back(std::move(f1));
+
+    MirrorBackendFrame fTimeout{};
+    fTimeout.Status = MirrorFrameStatus::TimeoutNoNewFrame;
+    fTimeout.RawHResult = DXGI_ERROR_WAIT_TIMEOUT;
+    mock->QueuedFrames.push_back(std::move(fTimeout));
+
+    WindowsMirrorSource source(std::move(mock));
+    MirrorSourceConfig cfg{};
+    cfg.TargetKind = MirrorTargetKind::Monitor;
+    ASSERT_TRUE(SUCCEEDED(source.Initialize(cfg)));
+    ASSERT_TRUE(source.AcquireNextFrame(16U).Status == MirrorFrameStatus::Acquired);
+    ASSERT_TRUE(source.AcquireNextFrame(16U).Status == MirrorFrameStatus::TimeoutNoNewFrame);
+    const HostConsumerMetricsSnapshot snap = source.GetMetricsSnapshot();
+    ASSERT_TRUE(SUCCEEDED(snap.LastErrorHResult));
+    ASSERT_TRUE(snap.HostProcessExitedNormally);
+    return true;
+}
+
 } // namespace
 
 int
@@ -637,6 +673,7 @@ main()
         {"MirrorPacerStaticIdleNeverSynthesizesAndReanchorsCleanly", &TestMirrorPacerStaticIdleNeverSynthesizesAndReanchorsCleanly},
         {"MirrorPacerBlankAndShutdownReleaseTexturesCleanly", &TestMirrorPacerBlankAndShutdownReleaseTexturesCleanly},
         {"MirrorPacerGateEvaluationPreservesEncodeRatio", &TestMirrorPacerGateEvaluationPreservesEncodeRatio},
+        {"TimeoutNoNewFrameDoesNotPoisonHostProcessExitedNormally", &TestTimeoutNoNewFrameDoesNotPoisonHostProcessExitedNormally},
     };
 
     int passed = 0;

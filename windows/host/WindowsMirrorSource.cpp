@@ -1413,7 +1413,10 @@ WindowsMirrorSource::AcquireNextFrame(uint32_t timeoutMsOverride) noexcept
 
     MirrorBackendFrame raw{};
     const HRESULT hr = activeBackend->AcquireNextFrame(timeoutMsOverride, m_config.IncludeCursor, raw);
-    m_metrics.LastHResult = raw.RawHResult;
+    if (raw.Status != MirrorFrameStatus::TimeoutNoNewFrame)
+    {
+        m_metrics.LastHResult = raw.RawHResult;
+    }
 
     res.Status = raw.Status;
     res.CaptureQpcTime = QueryQpcNow();
