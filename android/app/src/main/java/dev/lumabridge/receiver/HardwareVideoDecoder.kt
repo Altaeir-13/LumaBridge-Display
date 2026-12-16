@@ -546,7 +546,11 @@ class HardwareVideoDecoder(
         var decodedTotal = 0
         var releasedTotal = 0
         return try {
-            val (preDec, preRel) = drainOutputs(active, submitStartNs, onFrameRendered)
+            val (preDec, preRel) = drainOutputs(
+                active,
+                ((System.nanoTime() - submitStartNs) / 1_000L).coerceAtLeast(0L),
+                onFrameRendered,
+            )
             decodedTotal += preDec
             releasedTotal += preRel
 
