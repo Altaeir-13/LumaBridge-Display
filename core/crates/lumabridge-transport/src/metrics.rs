@@ -23,7 +23,8 @@ pub struct CongestionSnapshot {
     pub stream_media_records_received: u64,
 }
 
-/// AIMD congestion-driven target bitrate controller (`min_bps..=max_bps`).
+/// AIMD congestion-driven target bitrate controller (`min_bps..=max_bps`) with
+/// decrease hysteresis and ceiling-aware probing damping to prevent sawtooth collapse.
 #[derive(Debug, Clone)]
 pub struct BitrateAdvisor {
     min_bps: u64,
@@ -31,6 +32,11 @@ pub struct BitrateAdvisor {
     current_bps: u64,
     last_adjust_us: u64,
     min_adjust_interval_us: u64,
+    last_decrease_us: u64,
+    last_increase_us: u64,
+    last_loss_bps: Option<u64>,
+    decrease_cooldown_us: u64,
+    increase_cooldown_us: u64,
     clean_intervals: u32,
 }
 
@@ -51,6 +57,11 @@ impl BitrateAdvisor {
             current_bps: clamped_init,
             last_adjust_us: 0,
             min_adjust_interval_us: 100_000,
+            last_decrease_us: 0,
+            last_increase_us: 0,
+            last_loss_bps: None,
+            decrease_cooldown_us: 100_000,
+            increase_cooldown_us: 100_000,
             clean_intervals: 0,
         }
     }
@@ -88,20 +99,38 @@ impl BitrateAdvisor {
         let mild_congestion =
             snap.packet_loss_ppm >= 2_500 || snap.tx_queue_frames >= 2 || snap.rtt_us >= 45_000;
 
-        if heavy_congestion {
+        if heavy_congestion || mild_congestion {
             self.clean_intervals = 0;
-            // Multiplicative decrease (0.70x)
-            self.current_bps = (self.current_bps.saturating_mul(70) / 100).max(self.min_bps);
-        } else if mild_congestion {
-            self.clean_intervals = 0;
-            // Multiplicative decrease (0.85x)
-            self.current_bps = (self.current_bps.saturating_mul(85) / 100).max(self.min_bps);
+            let can_decrease = self.last_decrease_us == 0
+                || now_us.saturating_sub(self.last_decrease_us) >= self.decrease_cooldown_us;
+            if can_decrease {
+                self.last_loss_bps = Some(prev);
+                let factor = if heavy_congestion { 75 } else { 90 };
+                self.current_bps =
+                    (self.current_bps.saturating_mul(factor) / 100).max(self.min_bps);
+                self.last_decrease_us = now_us;
+            }
         } else {
             self.clean_intervals = self.clean_intervals.saturating_add(1);
-            if self.clean_intervals >= 3 {
-                // Additive increase (+5% capped at +1.5 Mbps/step)
-                let step = (self.current_bps / 20).clamp(250_000, 1_500_000);
+            let can_increase = self.last_increase_us == 0
+                || now_us.saturating_sub(self.last_increase_us) >= self.increase_cooldown_us;
+            if self.clean_intervals >= 3 && can_increase {
+                let base_step = (self.current_bps / 40).clamp(150_000, 500_000);
+                let step = match self.last_loss_bps {
+                    Some(cap)
+                        if self.current_bps >= (cap.saturating_mul(85) / 100)
+                            && self.current_bps < cap =>
+                    {
+                        (base_step / 2).max(100_000)
+                    }
+                    Some(cap) if self.current_bps >= cap && self.clean_intervals >= 12 => {
+                        self.last_loss_bps = None;
+                        base_step
+                    }
+                    _ => base_step,
+                };
                 self.current_bps = self.current_bps.saturating_add(step).min(self.max_bps);
+                self.last_increase_us = now_us;
             }
         }
 

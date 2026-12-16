@@ -2552,7 +2552,9 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                 }
             };
 
+            let ffi_overflow_idr_cooldown_us: u64 = 200_000;
             let start = Instant::now();
+            let mut last_ffi_overflow_idr_us: Option<u64> = None;
             let mut rx_ping_seq = 1u64;
             let mut next_rx_ping_at = Instant::now();
             let push_media_event = |ev: NodeMediaEvent,
@@ -2782,9 +2784,19 @@ pub unsafe extern "C" fn lb_node_receiver_start(
                             now_us,
                             session.telemetry_summary(),
                         ) {
-                            let _ = session
-                                .send_force_idr_feedback(disp_id, fid.saturating_sub(1), Some(gid))
-                                .await;
+                            let should_emit = last_ffi_overflow_idr_us.is_none_or(|prev| {
+                                now_us.saturating_sub(prev) >= ffi_overflow_idr_cooldown_us
+                            });
+                            if should_emit {
+                                last_ffi_overflow_idr_us = Some(now_us);
+                                let _ = session
+                                    .send_force_idr_feedback(
+                                        disp_id,
+                                        fid.saturating_sub(1),
+                                        Some(gid),
+                                    )
+                                    .await;
+                            }
                         }
                     }
                     Ok(None) => {}

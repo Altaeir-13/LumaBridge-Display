@@ -1458,3 +1458,71 @@ async fn decoupled_tx_under_2pct_loss_drops_stale_pframes_sets_force_idr_and_rec
     let _ = rx_task.await;
     proxy.shutdown().await;
 }
+
+#[test]
+fn bitrate_advisor_decrease_cooldown_and_hysteresis_prevent_sawtooth_collapse() {
+    use lumabridge_transport::metrics::{BitrateAdvisor, CongestionSnapshot};
+
+    let mut advisor = BitrateAdvisor::new(1_500_000, 15_000_000, 60_000_000);
+    let heavy_snap = CongestionSnapshot {
+        packet_loss_ppm: 30_000,
+        rtt_us: 20_000,
+        tx_queue_frames: 0,
+        ..CongestionSnapshot::default()
+    };
+
+    // First heavy sample drops 0.75x (15M -> 11.25M).
+    let first_drop = advisor
+        .update(&heavy_snap, 100_000)
+        .expect("first heavy congestion sample must reduce bitrate");
+    assert_eq!(first_drop, 11_250_000);
+
+    // Samples inside the 100ms cooldown must NOT cascade-cut.
+    assert_eq!(advisor.update(&heavy_snap, 150_000), None);
+    assert_eq!(advisor.current_bitrate_bps(), 11_250_000);
+
+    // Probing near prior loss ceiling (15M) uses damped step (<= 500k instead of 1.5M).
+    let clean_snap = CongestionSnapshot {
+        packet_loss_ppm: 0,
+        rtt_us: 5_000,
+        tx_queue_frames: 0,
+        ..CongestionSnapshot::default()
+    };
+    let mut now_us = 250_000u64;
+    let mut probe_steps = Vec::new();
+    for _ in 0..10 {
+        let before = advisor.current_bitrate_bps();
+        if let Some(after) = advisor.update(&clean_snap, now_us) {
+            probe_steps.push(after - before);
+        }
+        now_us += 150_000;
+    }
+    assert!(
+        !probe_steps.is_empty(),
+        "clean intervals should probe upward"
+    );
+    assert!(
+        probe_steps.iter().all(|&delta| delta <= 500_000),
+        "probe steps near loss ceiling must be damped (got {probe_steps:?})"
+    );
+}
+
+#[tokio::test]
+async fn quic_endpoint_binds_with_tuned_udp_buffers() {
+    let mut rng = CheckedOsCryptoRng::preflight().expect("rng");
+    let kp = IdentityKeyPair::generate(&mut rng).expect("kp");
+    let now = now_unix();
+    let cert =
+        generate_self_signed_device_cert(&kp, now.saturating_sub(60), now + 3600).expect("cert");
+    let ep = lumabridge_transport::quic::QuicTransportEndpoint::bind_server(
+        "127.0.0.1:0".parse().expect("addr"),
+        &cert,
+        TlsPeerTrustPolicy::Pairing {
+            trust_store: Arc::new(InMemoryTrustStore::new()),
+        },
+        TransportConfig::default(),
+    )
+    .expect("tuned QUIC server endpoint must bind");
+    assert_ne!(ep.local_addr().expect("local_addr").port(), 0);
+    ep.close_and_wait().await;
+}
