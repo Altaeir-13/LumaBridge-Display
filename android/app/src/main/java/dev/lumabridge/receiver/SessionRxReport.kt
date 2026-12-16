@@ -4,6 +4,7 @@ package dev.lumabridge.receiver
 import android.os.SystemClock
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 
 data class LatencyPercentiles(
     val samples: Int,
@@ -14,6 +15,7 @@ data class LatencyPercentiles(
 
 /**
  * Bounded circular latency sample buffer (`capacity = 4096`) for p50/p95/p99 stage accounting.
+ * Uses nearest-rank floor-index percentiles over the most recent `min(count, 4096)` samples.
  */
 class LatencyHistogram(private val capacity: Int = 4096) {
     private val ring = LongArray(capacity.coerceAtLeast(1))
@@ -58,11 +60,17 @@ class LatencyHistogram(private val capacity: Int = 4096) {
 
 data class SessionRxReport(
     val schemaVersion: Int,
+    val reportId: String,
+    val sessionGeneration: Long,
     val sessionSeq: Long,
     val attemptId: String,
     val startedMonotonicMs: Long,
+    val firstFrameMonotonicMs: Long?,
+    val lastFrameMonotonicMs: Long?,
     val endedMonotonicMs: Long,
-    val durationMs: Long,
+    val sessionLifecycleDurationMs: Long,
+    val listenAndPairDurationMs: Long,
+    val streamingDurationMs: Long,
     val endReason: String,
     val displayBackend: String,
     val decodeBackend: String,
@@ -89,6 +97,10 @@ data class SessionRxReport(
     val framesReleasedToSurface: Long,
     val framesConfirmedRendered: Long,
     val confirmedRenderSupported: Boolean,
+    val staleOrUncorrelatedRenderCallbacks: Long,
+    val duplicateRenderCallbacks: Long,
+    val unmatchedPendingRenderDropped: Long,
+    val pendingRenderCallbacksAtExport: Int,
     val decodeErrors: Long,
     val reconfigurations: Long,
     val surfaceSwaps: Long,
@@ -101,19 +113,23 @@ data class SessionRxReport(
     val cumulativeFramesConfirmedRendered: Long,
     val effectiveReleasedFps: Double,
     val effectiveConfirmedRenderedFps: Double,
-    val pollConsumeUs: LatencyPercentiles,
-    val decodeUs: LatencyPercentiles,
-    val surfaceReleaseUs: LatencyPercentiles,
-    val confirmedRenderUs: LatencyPercentiles,
+    val latencySamplingMethodology: String,
+    val pollLoopFrameProcessingUs: LatencyPercentiles,
+    val mediacodecSubmitCallUs: LatencyPercentiles,
+    val surfaceReleaseCallUs: LatencyPercentiles,
+    val surfaceToFrameRenderedConfirmUs: LatencyPercentiles,
+    val mediacodecSubmitToConfirmedRenderUs: LatencyPercentiles,
     val decoderPendingAtShutdown: Int,
     val surfaceAttachedAtShutdown: Boolean,
     val coreTelemetryJson: String?,
 )
 
 /**
- * Tracks strictly per-session Android pipeline metrics isolated from process-lifetime totals.
+ * Tracks strictly per-session Android pipeline metrics isolated from process-lifetime totals,
+ * with explicit separation between listen/pairing time and active streaming duration.
  */
 class SessionMetricsTracker(
+    private val sessionGeneration: Long,
     private val sessionSeq: Long,
     private val attemptId: String,
     private val transport: String,
@@ -121,7 +137,13 @@ class SessionMetricsTracker(
     private val height: Int,
     private val reconnections: Long,
     private val startedMonotonicMs: Long = SystemClock.elapsedRealtime(),
+    private val reportId: String = generateReportId(sessionSeq),
 ) {
+    var firstFrameMonotonicMs: Long? = null
+        private set
+    var lastFrameMonotonicMs: Long? = null
+        private set
+
     var ffiVideoFramesReceived: Long = 0L
     var ffiProtectedBlanksReceived: Long = 0L
     var ffiSessionClosedReceived: Long = 0L
@@ -131,10 +153,18 @@ class SessionMetricsTracker(
     var submitReturnedFalseCount: Long = 0L
     var decoderFlushes: Long = 0L
 
-    val pollConsumeHist = LatencyHistogram()
-    val decodeHist = LatencyHistogram()
-    val surfaceReleaseHist = LatencyHistogram()
-    val confirmedRenderHist = LatencyHistogram()
+    val pollLoopFrameProcessingHist = LatencyHistogram()
+    val mediacodecSubmitCallHist = LatencyHistogram()
+    val surfaceReleaseCallHist = LatencyHistogram()
+    val surfaceToConfirmHist = LatencyHistogram()
+    val submitToConfirmHist = LatencyHistogram()
+
+    fun markVideoFrameObserved(monotonicMs: Long = SystemClock.elapsedRealtime()) {
+        if (firstFrameMonotonicMs == null) {
+            firstFrameMonotonicMs = monotonicMs
+        }
+        lastFrameMonotonicMs = monotonicMs
+    }
 
     fun buildReport(
         endedMonotonicMs: Long,
@@ -144,17 +174,42 @@ class SessionMetricsTracker(
         blankSnapshot: ProtectedBlankSnapshot,
         coreTelemetryJson: String?,
     ): SessionRxReport {
-        val durationMs = (endedMonotonicMs - startedMonotonicMs).coerceAtLeast(1L)
-        val durationSec = durationMs.toDouble() / 1000.0
-        val releasedFps = decoderStats.framesReleasedToSurface.toDouble() / durationSec
-        val confirmedFps = decoderStats.framesConfirmedRendered.toDouble() / durationSec
+        val lifecycleMs = (endedMonotonicMs - startedMonotonicMs).coerceAtLeast(1L)
+        val firstMs = firstFrameMonotonicMs
+        val lastMs = lastFrameMonotonicMs
+        val listenPairMs = if (firstMs != null) {
+            (firstMs - startedMonotonicMs).coerceAtLeast(0L)
+        } else {
+            lifecycleMs
+        }
+        val streamingMs = if (firstMs != null && lastMs != null) {
+            (lastMs - firstMs).coerceAtLeast(1L)
+        } else {
+            0L
+        }
+        val releasedFps = if (streamingMs > 0L) {
+            decoderStats.framesReleasedToSurface.toDouble() / (streamingMs.toDouble() / 1000.0)
+        } else {
+            0.0
+        }
+        val confirmedFps = if (streamingMs > 0L) {
+            decoderStats.framesConfirmedRendered.toDouble() / (streamingMs.toDouble() / 1000.0)
+        } else {
+            0.0
+        }
         return SessionRxReport(
-            schemaVersion = 1,
+            schemaVersion = 2,
+            reportId = reportId,
+            sessionGeneration = sessionGeneration,
             sessionSeq = sessionSeq,
             attemptId = attemptId,
             startedMonotonicMs = startedMonotonicMs,
+            firstFrameMonotonicMs = firstMs,
+            lastFrameMonotonicMs = lastMs,
             endedMonotonicMs = endedMonotonicMs,
-            durationMs = durationMs,
+            sessionLifecycleDurationMs = lifecycleMs,
+            listenAndPairDurationMs = listenPairMs,
+            streamingDurationMs = streamingMs,
             endReason = endReason,
             displayBackend = "android_surface_view",
             decodeBackend = "android_mediacodec",
@@ -181,6 +236,10 @@ class SessionMetricsTracker(
             framesReleasedToSurface = decoderStats.framesReleasedToSurface,
             framesConfirmedRendered = decoderStats.framesConfirmedRendered,
             confirmedRenderSupported = decoderStats.confirmedRenderSupported,
+            staleOrUncorrelatedRenderCallbacks = decoderStats.staleOrUncorrelatedRenderCallbacks,
+            duplicateRenderCallbacks = decoderStats.duplicateRenderCallbacks,
+            unmatchedPendingRenderDropped = decoderStats.unmatchedPendingRenderDropped,
+            pendingRenderCallbacksAtExport = decoderStats.pendingRenderCallbacksAtExport,
             decodeErrors = decoderStats.decodeErrors,
             reconfigurations = decoderStats.reconfigurations,
             surfaceSwaps = decoderStats.surfaceSwaps,
@@ -193,14 +252,23 @@ class SessionMetricsTracker(
             cumulativeFramesConfirmedRendered = decoderStats.cumulativeFramesConfirmedRendered,
             effectiveReleasedFps = releasedFps,
             effectiveConfirmedRenderedFps = confirmedFps,
-            pollConsumeUs = pollConsumeHist.snapshot(),
-            decodeUs = decodeHist.snapshot(),
-            surfaceReleaseUs = surfaceReleaseHist.snapshot(),
-            confirmedRenderUs = confirmedRenderHist.snapshot(),
+            latencySamplingMethodology = "sliding_circular_window_4096_nearest_rank_percentiles",
+            pollLoopFrameProcessingUs = pollLoopFrameProcessingHist.snapshot(),
+            mediacodecSubmitCallUs = mediacodecSubmitCallHist.snapshot(),
+            surfaceReleaseCallUs = surfaceReleaseCallHist.snapshot(),
+            surfaceToFrameRenderedConfirmUs = surfaceToConfirmHist.snapshot(),
+            mediacodecSubmitToConfirmedRenderUs = submitToConfirmHist.snapshot(),
             decoderPendingAtShutdown = decoderStats.framesPendingInDecoder,
             surfaceAttachedAtShutdown = decoderStats.surfaceAttached,
             coreTelemetryJson = coreTelemetryJson,
         )
+    }
+
+    companion object {
+        fun generateReportId(sessionSeq: Long): String {
+            val suffix = UUID.randomUUID().toString().replace("-", "").take(8)
+            return "android-${System.currentTimeMillis()}-$suffix-s$sessionSeq"
+        }
     }
 }
 
@@ -230,6 +298,8 @@ object RxReportJsonSerializer {
 
     private fun jsonStr(v: String?): String = if (v == null) "null" else "\"${escapeJson(v)}\""
 
+    private fun jsonLongOrNull(v: Long?): String = v?.toString() ?: "null"
+
     private fun pctJson(p: LatencyPercentiles): String =
         "{\"samples\":${p.samples},\"p50_us\":${p.p50Us},\"p95_us\":${p.p95Us},\"p99_us\":${p.p99Us}}"
 
@@ -238,14 +308,20 @@ object RxReportJsonSerializer {
         val coreRaw = r.coreTelemetryJson?.trim()?.takeIf { it.startsWith("{") && it.endsWith("}") } ?: "null"
         val relFps = String.format(Locale.US, "%.2f", r.effectiveReleasedFps)
         val confFps = String.format(Locale.US, "%.2f", r.effectiveConfirmedRenderedFps)
-        return buildString(2048) {
+        return buildString(3072) {
             append("{\n")
             append("  \"schema_version\": ${r.schemaVersion},\n")
+            append("  \"report_id\": ${jsonStr(r.reportId)},\n")
+            append("  \"session_generation\": ${r.sessionGeneration},\n")
             append("  \"session_seq\": ${r.sessionSeq},\n")
             append("  \"attempt_id\": ${jsonStr(r.attemptId)},\n")
             append("  \"started_monotonic_ms\": ${r.startedMonotonicMs},\n")
+            append("  \"first_frame_monotonic_ms\": ${jsonLongOrNull(r.firstFrameMonotonicMs)},\n")
+            append("  \"last_frame_monotonic_ms\": ${jsonLongOrNull(r.lastFrameMonotonicMs)},\n")
             append("  \"ended_monotonic_ms\": ${r.endedMonotonicMs},\n")
-            append("  \"duration_ms\": ${r.durationMs},\n")
+            append("  \"session_lifecycle_duration_ms\": ${r.sessionLifecycleDurationMs},\n")
+            append("  \"listen_and_pair_duration_ms\": ${r.listenAndPairDurationMs},\n")
+            append("  \"streaming_duration_ms\": ${r.streamingDurationMs},\n")
             append("  \"end_reason\": ${jsonStr(r.endReason)},\n")
             append("  \"display_backend\": ${jsonStr(r.displayBackend)},\n")
             append("  \"decode_backend\": ${jsonStr(r.decodeBackend)},\n")
@@ -272,6 +348,10 @@ object RxReportJsonSerializer {
             append("  \"frames_released_to_surface\": ${r.framesReleasedToSurface},\n")
             append("  \"frames_confirmed_rendered\": ${r.framesConfirmedRendered},\n")
             append("  \"confirmed_render_supported\": ${r.confirmedRenderSupported},\n")
+            append("  \"stale_or_uncorrelated_render_callbacks\": ${r.staleOrUncorrelatedRenderCallbacks},\n")
+            append("  \"duplicate_render_callbacks\": ${r.duplicateRenderCallbacks},\n")
+            append("  \"unmatched_pending_render_dropped\": ${r.unmatchedPendingRenderDropped},\n")
+            append("  \"pending_render_callbacks_at_export\": ${r.pendingRenderCallbacksAtExport},\n")
             append("  \"decode_errors\": ${r.decodeErrors},\n")
             append("  \"reconfigurations\": ${r.reconfigurations},\n")
             append("  \"surface_swaps\": ${r.surfaceSwaps},\n")
@@ -284,11 +364,13 @@ object RxReportJsonSerializer {
             append("  \"cumulative_frames_confirmed_rendered\": ${r.cumulativeFramesConfirmedRendered},\n")
             append("  \"effective_released_fps\": $relFps,\n")
             append("  \"effective_confirmed_rendered_fps\": $confFps,\n")
+            append("  \"latency_sampling_methodology\": ${jsonStr(r.latencySamplingMethodology)},\n")
             append("  \"latencies_us\": {\n")
-            append("    \"poll_consume\": ${pctJson(r.pollConsumeUs)},\n")
-            append("    \"decode\": ${pctJson(r.decodeUs)},\n")
-            append("    \"surface_release\": ${pctJson(r.surfaceReleaseUs)},\n")
-            append("    \"confirmed_render\": ${pctJson(r.confirmedRenderUs)}\n")
+            append("    \"poll_loop_frame_processing\": ${pctJson(r.pollLoopFrameProcessingUs)},\n")
+            append("    \"mediacodec_submit_call\": ${pctJson(r.mediacodecSubmitCallUs)},\n")
+            append("    \"surface_release_call\": ${pctJson(r.surfaceReleaseCallUs)},\n")
+            append("    \"surface_to_frame_rendered_confirm\": ${pctJson(r.surfaceToFrameRenderedConfirmUs)},\n")
+            append("    \"mediacodec_submit_to_confirmed_render\": ${pctJson(r.mediacodecSubmitToConfirmedRenderUs)}\n")
             append("  },\n")
             append("  \"decoder_pending_at_shutdown\": ${r.decoderPendingAtShutdown},\n")
             append("  \"surface_attached_at_shutdown\": ${r.surfaceAttachedAtShutdown},\n")
@@ -304,7 +386,7 @@ object RxReportExporter {
             reportsDir.mkdirs()
         }
         val json = RxReportJsonSerializer.toJson(report)
-        val perSession = File(reportsDir, "rx-report-session-${report.sessionSeq}.json")
+        val perSession = File(reportsDir, "rx-report-${report.reportId}.json")
         perSession.writeText(json, Charsets.UTF_8)
 
         val tmp = File(reportsDir, "rx-report-latest.json.tmp")

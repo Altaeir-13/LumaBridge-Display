@@ -12,7 +12,6 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -67,6 +66,10 @@ data class ReceiverUiState(
         framesReleasedToSurface = 0L,
         framesConfirmedRendered = 0L,
         confirmedRenderSupported = true,
+        staleOrUncorrelatedRenderCallbacks = 0L,
+        duplicateRenderCallbacks = 0L,
+        unmatchedPendingRenderDropped = 0L,
+        pendingRenderCallbacksAtExport = 0,
         cumulativeFramesReleased = 0L,
         cumulativeFramesConfirmedRendered = 0L,
         framesRendered = 0L,
@@ -96,14 +99,19 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
     private val _uiState = MutableStateFlow(ReceiverUiState())
     val uiState: StateFlow<ReceiverUiState> = _uiState.asStateFlow()
 
+    private data class OwnedSession(
+        val generation: Long,
+        val session: AndroidReceiverSession,
+    )
+
     @Volatile
     private var currentSurface: Surface? = null
-    private val activeSession = AtomicReference<AndroidReceiverSession?>(null)
+    private val activeSession = AtomicReference<OwnedSession?>(null)
     @Volatile
     private var userStopped: Boolean = false
     @Volatile
     private var pendingDecisionDeferred: CompletableDeferred<AndroidPairingDecision>? = null
-    private var workerJob: Job? = null
+    private val lifecycleCoordinator = SessionLifecycleCoordinator()
 
     private val sessionSeqCounter = AtomicLong(0L)
     private var reconnectionCounter: Long = 0L
@@ -146,32 +154,51 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun startReceiver() {
-        if (workerJob?.isActive == true) return
         userStopped = false
-        workerJob = viewModelScope.launch(Dispatchers.IO) {
-            runSessionLoop()
-        }
+        lifecycleCoordinator.launchStartSerialized(
+            scope = viewModelScope,
+            dispatcher = Dispatchers.IO,
+            onImmediateInterruptOld = {
+                pendingDecisionDeferred?.cancel()
+                pendingDecisionDeferred = null
+                interruptActiveSession()
+            },
+            workerBlock = { generationId ->
+                runSessionLoop(generationId)
+            },
+        )
     }
 
     fun stopReceiver() {
         userStopped = true
         pendingDecisionDeferred?.cancel()
         pendingDecisionDeferred = null
-        val hadActiveWorker = workerJob?.isActive == true
-        workerJob?.cancel()
-        workerJob = null
-        teardownSessionOnly()
-        if (!hadActiveWorker) {
-            decoder.onSessionClosed()
-            blankRecovery.resetForNewSession()
-        }
+        lifecycleCoordinator.requestStopAsync(
+            scope = viewModelScope,
+            dispatcher = Dispatchers.IO,
+            onImmediateInterrupt = {
+                interruptActiveSession()
+            },
+            onAfterStopped = { stoppedGen ->
+                decoder.onSessionClosed(stoppedGen)
+                blankRecovery.resetForNewSession()
+                _uiState.update {
+                    it.copy(
+                        sessionState = SessionUiState.IDLE,
+                        endpoints = null,
+                        pendingPairing = null,
+                        blankState = ProtectedBlankState.NORMAL,
+                        decoderStats = decoder.snapshot(),
+                    )
+                }
+            },
+        )
         _uiState.update {
             it.copy(
                 sessionState = SessionUiState.IDLE,
                 endpoints = null,
                 pendingPairing = null,
                 blankState = ProtectedBlankState.NORMAL,
-                decoderStats = decoder.snapshot(),
             )
         }
     }
@@ -201,13 +228,14 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
-    private suspend fun runSessionLoop() {
-        while (viewModelScope.isActive && !userStopped) {
+    private suspend fun runSessionLoop(generationId: Long) {
+        while (viewModelScope.isActive && !userStopped && lifecycleCoordinator.isCurrentGeneration(generationId)) {
             val snapshot = _uiState.value
             val currentSessionSeq = sessionSeqCounter.incrementAndGet()
-            decoder.resetSessionStats()
+            decoder.beginSession(generationId)
             blankRecovery.resetForNewSession()
             val tracker = SessionMetricsTracker(
+                sessionGeneration = generationId,
                 sessionSeq = currentSessionSeq,
                 attemptId = "android-session-$currentSessionSeq",
                 transport = snapshot.transport.name,
@@ -215,10 +243,14 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                 height = snapshot.videoHeight,
                 reconnections = reconnectionCounter,
             )
-            decoder.setConfirmedRenderCallback { confirmedLatencyUs ->
-                tracker.confirmedRenderHist.record(confirmedLatencyUs)
+            decoder.setConfirmedRenderCallback { surfaceToConfirmUs, submitToConfirmUs ->
+                if (lifecycleCoordinator.isCurrentGeneration(generationId)) {
+                    tracker.surfaceToConfirmHist.record(surfaceToConfirmUs)
+                    tracker.submitToConfirmHist.record(submitToConfirmUs)
+                }
             }
             var endReason = "unknown"
+            var localSession: AndroidReceiverSession? = null
 
             val config = AndroidReceiverConfig(
                 friendlyName = snapshot.friendlyName.ifBlank { "LumaBridge Android" },
@@ -259,7 +291,13 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
 
             try {
                 val session = AndroidReceiverSession(config, approvalHandler)
-                activeSession.set(session)
+                localSession = session
+                val owned = OwnedSession(generation = generationId, session = session)
+                activeSession.set(owned)
+                if (!lifecycleCoordinator.isCurrentGeneration(generationId)) {
+                    endReason = "superseded_before_listen"
+                    return
+                }
                 val endpoints = session.endpoints()
                 _uiState.update {
                     it.copy(
@@ -272,23 +310,30 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
 
-                endReason = pollSessionEvents(session, tracker)
+                endReason = pollSessionEvents(session, tracker, generationId)
             } catch (t: Throwable) {
                 endReason = "error:${t::class.java.simpleName}"
-                _uiState.update {
-                    it.copy(
-                        sessionState = SessionUiState.ERROR,
-                        lastError = t.message ?: t::class.java.simpleName,
-                    )
+                if (lifecycleCoordinator.isCurrentGeneration(generationId)) {
+                    _uiState.update {
+                        it.copy(
+                            sessionState = SessionUiState.ERROR,
+                            lastError = t.message ?: t::class.java.simpleName,
+                        )
+                    }
                 }
             } finally {
-                val coreJson = activeSession.get()?.let { runCatching { it.exportTelemetryJson() }.getOrNull() }
-                teardownSessionOnly()
-                decoder.setConfirmedRenderCallback(null)
+                val coreJson = localSession?.let { runCatching { it.exportTelemetryJson() }.getOrNull() }
+                teardownOwnedSession(generationId, localSession)
+                if (lifecycleCoordinator.isCurrentGeneration(generationId)) {
+                    decoder.awaitPendingRenderCallbacks(100L)
+                    decoder.setConfirmedRenderCallback(null)
+                }
                 val endDecoderStats = decoder.snapshot()
                 val endBlankStats = blankRecovery.snapshot()
-                decoder.onSessionClosed()
-                blankRecovery.resetForNewSession()
+                decoder.onSessionClosed(generationId)
+                if (lifecycleCoordinator.isCurrentGeneration(generationId)) {
+                    blankRecovery.resetForNewSession()
+                }
 
                 val report = tracker.buildReport(
                     endedMonotonicMs = SystemClock.elapsedRealtime(),
@@ -301,24 +346,31 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                 val reportFile = runCatching { RxReportExporter.writeAtomic(reportsDir, report) }.getOrNull()
                 Log.i(
                     "LumaBridgeRxReport",
-                    "seq=${report.sessionSeq} transport=${report.transport} durMs=${report.durationMs} " +
+                    "id=${report.reportId} gen=${report.sessionGeneration} seq=${report.sessionSeq} " +
+                        "transport=${report.transport} streamMs=${report.streamingDurationMs} " +
                         "ffiRx=${report.ffiVideoFramesReceived} sub=${report.framesSubmittedToCodec} " +
                         "rel=${report.framesReleasedToSurface} conf=${report.framesConfirmedRendered} " +
+                        "staleCb=${report.staleOrUncorrelatedRenderCallbacks} dupCb=${report.duplicateRenderCallbacks} " +
                         "unavail=${report.inputBufferUnavailableCount} err=${report.decodeErrors} " +
-                        "relFps=${"%.2f".format(report.effectiveReleasedFps)} end=${report.endReason}",
+                        "confFps=${"%.2f".format(report.effectiveConfirmedRenderedFps)} end=${report.endReason}",
                 )
-                _uiState.update {
-                    it.copy(
-                        telemetryJson = coreJson,
-                        blankState = ProtectedBlankState.NORMAL,
-                        decoderStats = decoder.snapshot(),
-                        lastReportPath = reportFile?.absolutePath ?: it.lastReportPath,
-                    )
+                if (lifecycleCoordinator.isCurrentGeneration(generationId)) {
+                    _uiState.update {
+                        it.copy(
+                            telemetryJson = coreJson,
+                            blankState = ProtectedBlankState.NORMAL,
+                            decoderStats = decoder.snapshot(),
+                            lastReportPath = reportFile?.absolutePath ?: it.lastReportPath,
+                        )
+                    }
                 }
             }
 
-            if (userStopped || !_uiState.value.autoReconnect) {
-                if (!userStopped && _uiState.value.sessionState != SessionUiState.ERROR) {
+            if (userStopped || !_uiState.value.autoReconnect || !lifecycleCoordinator.isCurrentGeneration(generationId)) {
+                if (!userStopped &&
+                    lifecycleCoordinator.isCurrentGeneration(generationId) &&
+                    _uiState.value.sessionState != SessionUiState.ERROR
+                ) {
                     _uiState.update { it.copy(sessionState = SessionUiState.DISCONNECTED, endpoints = null) }
                 }
                 break
@@ -329,9 +381,13 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun pollSessionEvents(session: AndroidReceiverSession, tracker: SessionMetricsTracker): String {
+    private fun pollSessionEvents(
+        session: AndroidReceiverSession,
+        tracker: SessionMetricsTracker,
+        generationId: Long,
+    ): String {
         var telemetryTick = 0
-        while (viewModelScope.isActive && !userStopped) {
+        while (viewModelScope.isActive && !userStopped && lifecycleCoordinator.isCurrentGeneration(generationId)) {
             val pollStartNs = System.nanoTime()
             val event = session.pollEvent(25u)
             when (event.kind) {
@@ -364,9 +420,10 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                 }
                 AndroidMediaEventKind.VIDEO_FRAME -> {
                     tracker.ffiVideoFramesReceived++
+                    tracker.markVideoFrameObserved()
                     handleVideoFrame(session, event, tracker)
                     val consumeUs = ((System.nanoTime() - pollStartNs) / 1_000L).coerceAtLeast(0L)
-                    tracker.pollConsumeHist.record(consumeUs)
+                    tracker.pollLoopFrameProcessingHist.record(consumeUs)
                 }
                 AndroidMediaEventKind.SESSION_CLOSED -> {
                     tracker.ffiSessionClosedReceived++
@@ -374,7 +431,11 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
-        return if (userStopped) "user_stopped" else "cancelled"
+        return when {
+            !lifecycleCoordinator.isCurrentGeneration(generationId) -> "superseded"
+            userStopped -> "user_stopped"
+            else -> "cancelled"
+        }
     }
 
     private fun handleVideoFrame(
@@ -422,15 +483,15 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
                 payload = event.payload,
                 presentationTimeUs = event.captureTsUs.toLong(),
                 isKeyframe = event.isKeyframe,
-            ) { decodeUs, presentUs, presentMeasured ->
-                tracker.decodeHist.record(decodeUs)
+            ) { submitCallUs, releaseCallUs, presentMeasured ->
+                tracker.mediacodecSubmitCallHist.record(submitCallUs)
                 if (presentMeasured) {
                     framesProduced++
-                    tracker.surfaceReleaseHist.record(presentUs)
+                    tracker.surfaceReleaseCallHist.record(releaseCallUs)
                 }
                 session.recordFrameTiming(
-                    decodeUs = decodeUs.toULong(),
-                    presentUs = presentUs.toULong(),
+                    decodeUs = submitCallUs.toULong(),
+                    presentUs = releaseCallUs.toULong(),
                     presentMeasured = presentMeasured,
                 )
             }
@@ -476,11 +537,25 @@ class ReceiverViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun teardownSessionOnly() {
-        val existing = activeSession.getAndSet(null)
-        if (existing != null) {
-            runCatching { existing.stop() }
-            runCatching { existing.close() }
+    private fun interruptActiveSession() {
+        val current = activeSession.get()
+        if (current != null) {
+            runCatching { current.session.stop() }
+        }
+    }
+
+    private fun teardownOwnedSession(generationId: Long, ownedLocal: AndroidReceiverSession?) {
+        val current = activeSession.get()
+        if (current != null && current.generation == generationId && (ownedLocal == null || current.session === ownedLocal)) {
+            if (activeSession.compareAndSet(current, null)) {
+                runCatching { current.session.stop() }
+                runCatching { current.session.close() }
+                return
+            }
+        }
+        if (ownedLocal != null) {
+            runCatching { ownedLocal.stop() }
+            runCatching { ownedLocal.close() }
         }
     }
 

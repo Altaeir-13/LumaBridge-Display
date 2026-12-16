@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 package dev.lumabridge.receiver
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -140,6 +145,7 @@ class ReceiverUnitTests {
     @Test
     fun sessionRxReportIsolatesPerSessionMetricsAndRedactsSecrets() {
         val tracker = SessionMetricsTracker(
+            sessionGeneration = 7L,
             sessionSeq = 4L,
             attemptId = "FB-04-test",
             transport = "QUIC_DATAGRAM",
@@ -149,9 +155,13 @@ class ReceiverUnitTests {
             startedMonotonicMs = 1_000L,
         )
         tracker.ffiVideoFramesReceived = 900L
+        tracker.markVideoFrameObserved(monotonicMs = 3_000L)
+        tracker.markVideoFrameObserved(monotonicMs = 18_000L)
         tracker.submitReturnedFalseCount = 2L
-        tracker.decodeHist.record(4200L)
-        tracker.confirmedRenderHist.record(1800L)
+        tracker.mediacodecSubmitCallHist.record(420L)
+        tracker.surfaceReleaseCallHist.record(180L)
+        tracker.surfaceToConfirmHist.record(1100L)
+        tracker.submitToConfirmHist.record(1800L)
 
         val decStats = DecoderStatsSnapshot(
             activeCodecName = "c2.mtk.avc.decoder",
@@ -166,6 +176,10 @@ class ReceiverUnitTests {
             framesReleasedToSurface = 896L,
             framesConfirmedRendered = 895L,
             confirmedRenderSupported = true,
+            staleOrUncorrelatedRenderCallbacks = 0L,
+            duplicateRenderCallbacks = 0L,
+            unmatchedPendingRenderDropped = 0L,
+            pendingRenderCallbacksAtExport = 0,
             cumulativeFramesReleased = 52_000L,
             cumulativeFramesConfirmedRendered = 51_900L,
             framesRendered = 896L,
@@ -185,7 +199,7 @@ class ReceiverUnitTests {
         )
 
         val report = tracker.buildReport(
-            endedMonotonicMs = 16_000L,
+            endedMonotonicMs = 18_500L,
             endReason = "session_closed",
             networkMediums = listOf("USB_TETHERING_IP:10.118.125.80"),
             decoderStats = decStats,
@@ -196,11 +210,21 @@ class ReceiverUnitTests {
         assertEquals(896L, report.framesReleasedToSurface)
         assertEquals(895L, report.framesConfirmedRendered)
         assertEquals(52_000L, report.cumulativeFramesReleased)
-        assertEquals(15_000L, report.durationMs)
+        assertEquals(17_500L, report.sessionLifecycleDurationMs)
+        assertEquals(2_000L, report.listenAndPairDurationMs)
+        assertEquals(15_000L, report.streamingDurationMs)
         assertEquals(0, report.decoderPendingAtShutdown)
+
+        val reportId2 = SessionMetricsTracker.generateReportId(4L)
+        assertNotEquals(report.reportId, reportId2)
 
         val json = RxReportJsonSerializer.toJson(report)
         assertTrue(json.contains("\"attempt_id\": \"FB-04-test\""))
+        assertTrue(json.contains("\"listen_and_pair_duration_ms\": 2000"))
+        assertTrue(json.contains("\"streaming_duration_ms\": 15000"))
+        assertTrue(json.contains("\"latency_sampling_methodology\": \"sliding_circular_window_4096_nearest_rank_percentiles\""))
+        assertTrue(json.contains("\"mediacodec_submit_to_confirmed_render\":"))
+        assertTrue(json.contains("\"surface_to_frame_rendered_confirm\":"))
         assertTrue(json.contains("\"frames_confirmed_rendered\": 895"))
         assertTrue(json.contains("\"cumulative_frames_released\": 52000"))
         assertTrue(json.contains("\"core_telemetry\": {\"frames_delivered\":900}"))
@@ -221,5 +245,99 @@ class ReceiverUnitTests {
         assertEquals(0L, recovery.protectedBlanksApplied)
         assertEquals(0L, recovery.droppedNonIdr)
         assertEquals(0L, recovery.droppedGopMismatch)
+    }
+
+    @Test
+    fun rapidStopStartSerializesWorkersAndProtectsNewGenerationState() = runBlocking<Unit> {
+        val coordinator = SessionLifecycleCoordinator()
+        val oldFinallyStarted = CompletableDeferred<Unit>()
+        val allowOldFinallyFinish = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+
+        coordinator.launchStartSerialized(
+            scope = this,
+            dispatcher = Dispatchers.Default,
+            onImmediateInterruptOld = {},
+        ) { gen1 ->
+            try {
+                events.add("start:$gen1")
+                delay(5_000L)
+            } finally {
+                oldFinallyStarted.complete(Unit)
+                allowOldFinallyFinish.await()
+                if (coordinator.isCurrentGeneration(gen1)) {
+                    events.add("old_wiped_state:$gen1")
+                } else {
+                    events.add("old_finally_gated:$gen1")
+                }
+            }
+        }
+        delay(50L)
+        allowOldFinallyFinish.complete(Unit)
+        val gen2 = coordinator.restartSerialized(
+            scope = this,
+            dispatcher = Dispatchers.Default,
+            onImmediateInterruptOld = { events.add("interrupt_old") },
+        ) { gen ->
+            events.add("start:$gen")
+            assertTrue(coordinator.isCurrentGeneration(gen))
+        }
+        delay(80L)
+        assertTrue(events.contains("old_finally_gated:1"))
+        assertFalse(events.any { it.startsWith("old_wiped_state:") })
+        assertTrue(events.contains("start:$gen2"))
+        coordinator.stopAndJoin()
+    }
+
+    @Test
+    fun frameRenderCorrelatorRejectsStaleCodecSessionAndDuplicates() {
+        val correlator = FrameRenderCorrelator(maxPending = 8)
+        correlator.beginSession(sessionGeneration = 1L)
+        val codec1 = correlator.nextCodecInstance()
+
+        correlator.recordReleasedToSurface(
+            presentationTimeUs = 1000L,
+            codecInstanceSeq = codec1,
+            sessionGeneration = 1L,
+            submitStartNs = 10_000L,
+            releaseStartNs = 20_000L,
+        )
+        // Exact match confirms once.
+        val ok = correlator.onCallback(codec1, 1L, 1000L, 35_000L)
+        assertTrue(ok.confirmed)
+        assertEquals(15L, ok.surfaceToConfirmUs)
+        assertEquals(25L, ok.submitToConfirmUs)
+
+        // Duplicate PTS rejected.
+        val dup = correlator.onCallback(codec1, 1L, 1000L, 40_000L)
+        assertFalse(dup.confirmed)
+
+        // Old codec instance / new session generation rejected as stale.
+        val codec2 = correlator.nextCodecInstance()
+        correlator.recordReleasedToSurface(2000L, codec2, 1L, 50_000L, 60_000L)
+        assertFalse(correlator.onCallback(codec1, 1L, 2000L, 70_000L).confirmed)
+        assertFalse(correlator.onCallback(codec2, 99L, 2000L, 70_000L).confirmed)
+
+        // Matching codec2 drains cleanly to 0 pending.
+        assertTrue(correlator.onCallback(codec2, 1L, 2000L, 80_000L).confirmed)
+        assertEquals(0, correlator.awaitPending(50L))
+
+        val snap = correlator.snapshot()
+        assertEquals(2L, snap.confirmedCount)
+        assertEquals(1L, snap.duplicateCount)
+        assertEquals(2L, snap.staleOrUncorrelatedCount)
+    }
+
+    @Test
+    fun decoderGenerationGuardIgnoresStaleCloseAndSurvivesSurfaceRecreation() {
+        val decoder = HardwareVideoDecoder(allowSoftwareFallback = false)
+        decoder.beginSession(sessionGeneration = 10L)
+        decoder.onSurfaceDestroyed()
+        assertFalse(decoder.snapshot().surfaceAttached)
+        // Closing stale generation 9 must be a no-op; closing active generation 10 succeeds.
+        decoder.onSessionClosed(sessionGeneration = 9L)
+        decoder.onSessionClosed(sessionGeneration = 10L)
+        assertEquals(0, decoder.snapshot().framesPendingInDecoder)
+        decoder.release()
     }
 }
